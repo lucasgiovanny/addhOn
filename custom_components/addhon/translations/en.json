@@ -667,8 +667,11 @@
         "name": "Hot water level"
       },
       "usable_hot_water": {
-        "name": "Usable hot water",
+        "name": "Hot water at 40 °C",
         "state_attributes": {
+          "tank_temperature": {
+            "name": "Tank temperature"
+          },
           "cold_inlet_temperature": {
             "name": "Mains water temperature"
           },

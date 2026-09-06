@@ -269,7 +269,7 @@ It stays exposed and enabled anyway — it is the figure the official app shows,
 matching the app is worth an entity. It is simply not the reading that answers *how much
 hot water have I got left*.
 
-### *Usable hot water* — the reading that does answer it
+### *Hot water at 40 °C* — the reading that does answer it
 
 A derived sensor (**litres**), from the tank's own two facts plus one setting:
 
@@ -279,34 +279,60 @@ litres at 40 °C = productVolume × (temp − mains) / (40 − mains)
 
 40 °C is how storage tanks are rated everywhere else (EN 16147 measures a heat pump water
 heater's usable output as the litres of 40 °C water it delivers in one draw) and is about
-what a hot shower runs at, so the number reads as *litres of shower left*. A 250 L tank at
-59 °C with 15 °C mains carries **440** of them — more than the tank holds, which is the
-point: that is what mixing buys.
+what a hot shower runs at, so the number reads as *litres of shower left*.
+
+#### It reads higher than the tank holds. That is the answer, not a bug
+
+A 250 L tank at 60 °C reports **450 L**, and the first thing anyone says is *"impossible,
+mine is 250 L"*. Work the mix:
+
+```
+250 L at 60 °C  +  200 L of mains at 15 °C  =  450 L at 40 °C
+      (250 × 60 + 200 × 15) / 450 = 40.0 °C
+```
+
+450 is what the shower gets, and it is what the question *is there another shower in
+there?* is actually asking. Capping it at the tank volume would answer a different
+question — one the tank temperature already answers on its own.
+
+This is why the reference temperature sits in the **entity name**: "Usable hot water:
+450 L" invites the tank reading, "Hot water at 40 °C: 450 L" cannot (renamed in v6.1.1,
+after exactly that report). The figure only exceeds the tank volume while the tank is
+above 40 °C — below it the sensor reads 0, because water under 40 °C cannot be blended up
+to 40 °C at all.
 
 It moves with **every degree**: `volume / (40 − mains)` litres per °C, so 10 L/°C at 15 °C
 mains and 17 L/°C at 25 °C.
 
-| | *Hot water level* | *Usable hot water* |
+| | *Hot water level* | *Hot water at 40 °C* |
 |---|---|---|
 | Source | the appliance's own gauge | derived from volume + temperature |
 | Resolution | 12 steps of the setpoint | continuous |
-| Observed over 6 days | 2 distinct values | 1 per degree |
+| Observed over 6 days | 2 distinct values | 12 distinct values |
 | Unit | % | litres at 40 °C |
+| Ceiling | 100% | none while the tank is above 40 °C |
 
 **Set your mains temperature.** *Settings → Devices & services → addhOn → Configure →
 Mains water temperature*, in °C. It is the one input the appliance cannot report, it is
 per account (a household has one incoming main), and it shifts with the season. The
 default is 15 °C, deliberately on the low side: understating the mains understates the
 litres, so an unconfigured install errs towards running out rather than towards a promise
-the tank cannot keep. The sensor reads the setting live — no reload, the new figure lands
-on the next poll.
+the tank cannot keep. **Warmer mains raise the figure**, which is counter-intuitive until
+you see why — less cold water is needed to reach 40 °C, so the same tank stretches
+further. The sensor reads the setting live: no reload, the new figure lands on the next
+poll.
+
+**Checking the number.** All four inputs ship as attributes — `tank_temperature`,
+`cold_inlet_temperature`, `mixed_temperature`, `tank_volume` — precisely so the sum can be
+closed by hand rather than believed. Three of them would not be enough to do that.
 
 **The caveat, stated plainly.** The formula assumes a **fully mixed tank**, and a real one
-stratifies: right after a draw the top is hot, the bottom is cold, and the single `temp`
-probe reads the layer it sits in. The estimate is therefore at its most generous exactly
-when the tank has just been drawn down. It is a planning figure, not a meter — which is
-why the sensor publishes its three inputs (`cold_inlet_temperature`, `mixed_temperature`,
-`tank_volume`) as attributes: the arithmetic is there to be checked, not trusted.
+stratifies: as you draw, cold water enters the bottom and the outlet temperature falls, so
+you never get the whole tank at its measured temperature. The single `temp` probe reads
+the layer it sits in. The estimate is therefore at its most generous exactly when the tank
+has just been drawn down — treat it as a planning figure, not a meter. No fudge factor is
+applied: the honest formula with its assumption stated beats a correction factor nothing
+in the evidence supports.
 
 The sensor exists only where the appliance reports **both** `productVolume` and `temp`. A
 model that does not publish its own volume gets no entity rather than a figure resting on

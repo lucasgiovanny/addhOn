@@ -554,8 +554,11 @@
         "name": "Nível de água quente"
       },
       "usable_hot_water": {
-        "name": "Água quente disponível",
+        "name": "Água quente a 40 °C",
         "state_attributes": {
+          "tank_temperature": {
+            "name": "Temperatura do tanque"
+          },
           "cold_inlet_temperature": {
             "name": "Temperatura da água da rua"
           },

@@ -667,8 +667,11 @@
         "name": "Livello acqua calda"
       },
       "usable_hot_water": {
-        "name": "Acqua calda utilizzabile",
+        "name": "Acqua calda a 40 °C",
         "state_attributes": {
+          "tank_temperature": {
+            "name": "Temperatura serbatoio"
+          },
           "cold_inlet_temperature": {
             "name": "Temperatura acqua di rete"
           },

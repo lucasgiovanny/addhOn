@@ -2195,6 +2195,13 @@ class HonMeanWaterConsumption(HonBaseEntity, SensorEntity):
 class HonHwUsableHotWater(HonBaseEntity, SensorEntity):
     """Litres of 40 C water the tank can still deliver -- the gauge the appliance lacks.
 
+    IT READS HIGHER THAN THE TANK HOLDS, AND THAT IS THE ANSWER, NOT THE BUG. 250 litres
+    at 60 C blended with 200 litres of 15 C mains is 450 litres at 40 C, and 450 is what
+    a shower actually gets. The first user to see it read it as tank contents and said
+    "impossible, mine is 250 L" (v6.1.1), which is why the reference temperature now
+    lives in the ENTITY NAME: "450 L" invites that reading, "Hot water at 40 C: 450 L"
+    cannot. The four numbers behind it ship as attributes for the same reason.
+
     DERIVED from three inputs, so it cannot be a description-table row (those read a
     single attr_key): the tank's volume, its temperature, and the household's mains
     temperature -- and the third is not a device reading at all, it comes from the config
@@ -2243,13 +2250,16 @@ class HonHwUsableHotWater(HonBaseEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict:
-        """The three inputs behind the figure, so it can be checked instead of trusted.
+        """Every input behind the figure, so it can be CHECKED instead of trusted.
 
-        An estimate whose assumptions are invisible is one nobody can argue with, and the
-        mains temperature in particular is a SETTING rather than a measurement: a number
-        that looks wrong here is almost always a number computed from the wrong one.
+        All four, not the three the sensor is configured with: without the tank
+        temperature the sum does not close, and closing it by hand is exactly what a user
+        who thinks the number is impossible needs to be able to do. The mains temperature
+        in particular is a SETTING rather than a measurement, so a figure that looks wrong
+        is almost always a figure computed from the wrong one.
         """
         return {
+            "tank_temperature": self._get_attr(HW_TEMP_ATTR),
             "cold_inlet_temperature": self._cold_inlet,
             "mixed_temperature": HW_USABLE_MIX_TEMP,
             "tank_volume": self._get_attr(HW_TANK_VOLUME_ATTR),

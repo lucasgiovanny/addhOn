@@ -1914,18 +1914,43 @@ class UsableHotWaterEntityTest(unittest.IsolatedAsyncioTestCase):
         entity._entry.options.update(self._cold(25.0))
         self.assertEqual(567.0, entity.native_value)
 
-    async def test_it_publishes_the_three_inputs_behind_the_figure(self) -> None:
+    async def test_it_publishes_every_input_behind_the_figure(self) -> None:
         from custom_components.addhon.hw_values import HW_USABLE_MIX_TEMP
 
         entity = await self._entity(options=self._cold(22.0))
         self.assertEqual(
             {
+                "tank_temperature": "59",
                 "cold_inlet_temperature": 22.0,
                 "mixed_temperature": HW_USABLE_MIX_TEMP,
                 "tank_volume": "250",
             },
             entity.extra_state_attributes,
         )
+
+    async def test_the_published_inputs_reproduce_the_state(self) -> None:
+        """The four attributes must CLOSE the sum, or they cannot settle an argument.
+
+        This is the test a user runs by hand when the figure looks impossible (v6.1.1:
+        450 L on a 250 L tank), so it is worth one here.
+        """
+        entity = await self._entity(options=self._cold(15.0))
+        attrs = entity.extra_state_attributes
+        volume = float(attrs["tank_volume"])
+        tank = float(attrs["tank_temperature"])
+        mains = float(attrs["cold_inlet_temperature"])
+        mixed = float(attrs["mixed_temperature"])
+        self.assertEqual(
+            round(volume * (tank - mains) / (mixed - mains)), entity.native_value
+        )
+
+    async def test_the_figure_may_exceed_the_tank_and_still_be_right(self) -> None:
+        # 250 L at 60 C blended with 200 L of 15 C mains IS 450 L at 40 C. A cap at the
+        # tank volume would be the wrong fix for the complaint that produced this test.
+        entity = await self._entity(
+            attributes={"productVolume": "250", "temp": "60"}, options=self._cold(15.0)
+        )
+        self.assertEqual(450.0, entity.native_value)
 
     async def test_it_reports_litres_and_records_statistics(self) -> None:
         entity = await self._entity()
