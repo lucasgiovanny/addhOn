@@ -606,6 +606,35 @@ def _install_selector_stubs() -> None:
             },
         ),
     )
+    # The options screen declares the mains-water temperature with a NumberSelector, so
+    # the same harness needs its three symbols. Same shape as the text one: keyword-only
+    # config, and callable because voluptuous invokes a schema value as a validator.
+    selector.NumberSelectorMode = getattr(
+        selector,
+        "NumberSelectorMode",
+        type("NumberSelectorMode", (), {"BOX": "box", "SLIDER": "slider"}),
+    )
+    selector.NumberSelectorConfig = getattr(
+        selector,
+        "NumberSelectorConfig",
+        type(
+            "NumberSelectorConfig",
+            (),
+            {"__init__": lambda self, **kwargs: self.__dict__.update(kwargs)},
+        ),
+    )
+    selector.NumberSelector = getattr(
+        selector,
+        "NumberSelector",
+        type(
+            "NumberSelector",
+            (),
+            {
+                "__init__": lambda self, config=None: setattr(self, "config", config),
+                "__call__": lambda self, value: value,
+            },
+        ),
+    )
 
 
 def _install_service_helper_stubs() -> None:

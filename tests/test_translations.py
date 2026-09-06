@@ -176,7 +176,12 @@ class OptionsScreenTranslationTest(unittest.TestCase):
     config-flow schema, not an entity translation_key, so an unlabelled toggle would
     render as a raw key like `enable_experimental` with no test complaining."""
 
-    OPTION_KEYS = ("enable_debug", "enable_mqtt_debug", "enable_experimental")
+    OPTION_KEYS = (
+        "enable_debug",
+        "enable_mqtt_debug",
+        "enable_experimental",
+        "hw_cold_inlet_temp",
+    )
 
     def setUp(self) -> None:
         self.data = {lang: _load(lang) for lang in LANGS}
@@ -222,11 +227,15 @@ class OptionsScreenTranslationTest(unittest.TestCase):
                 self.assertIn(fragment, text, f"{lang}: {fragment}")
 
     def test_the_options_title_is_not_debug_only(self) -> None:
-        # The screen carries a non-debug toggle now; a "Debug options" title would
-        # mislabel it.
+        # The screen carries a non-debug toggle and a mains-temperature field now; a
+        # "Debug options" title would mislabel it. Checked in every language the file
+        # ships, and in each one's OWN word for it -- the English fragment alone let
+        # "Opcoes de depuracao" survive in both Portuguese files until v6.1.0.
+        forbidden = ("ebug", "epuraç", "iagnóstic", "iagnostic")
         for lang in LANGS:
             title = self.data[lang]["options"]["step"]["init"]["title"]
-            self.assertNotIn("ebug", title, f"{lang}: {title}")
+            for fragment in forbidden:
+                self.assertNotIn(fragment, title, f"{lang}: {title}")
 
 
 class AirPurifierTranslationTest(unittest.TestCase):

@@ -53,7 +53,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 
 from homeassistant.config_entries import ConfigEntry
@@ -77,7 +77,10 @@ from .const import (
     CONF_ENABLE_DEBUG,
     CONF_ENABLE_EXPERIMENTAL,
     CONF_ENABLE_MQTT_DEBUG,
+    CONF_HW_COLD_INLET_TEMP,
     DOMAIN,
+    HW_COLD_INLET_MAX,
+    HW_COLD_INLET_MIN,
     PROGRAM_PARAM_NAMES,
 )
 from .debug_utils import _MAC_RE, redact_id
@@ -3153,6 +3156,19 @@ def _last_error(hass: HomeAssistant, entry: ConfigEntry) -> dict | None:
     return out
 
 
+def _is_cold_inlet(value) -> bool:
+    """True for a mains temperature the Configure screen could actually have written.
+
+    `bool` is excluded explicitly because it IS an int in Python, and True would
+    otherwise pass a range test as 1.
+    """
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and HW_COLD_INLET_MIN <= value <= HW_COLD_INLET_MAX
+    )
+
+
 # The option keys the Configure screen writes (config_flow.OptionsFlowHandler),
 # taken from the CONF_ constants so renaming one cannot leave a stale literal
 # here that quietly demotes a live toggle to `***`. CONF_AUTH_DIAGNOSTICS is
@@ -3160,9 +3176,17 @@ def _last_error(hass: HomeAssistant, entry: ConfigEntry) -> dict | None:
 # strips it before anything is validated or persisted, so it is not an option
 # key, and a build that ever left it in `entry.options` should be told so by the
 # mask rather than trusted.
-_KNOWN_OPTIONS = frozenset(
-    {CONF_ENABLE_DEBUG, CONF_ENABLE_EXPERIMENTAL, CONF_ENABLE_MQTT_DEBUG}
-)
+#
+# Each name maps to the SHAPE it is admitted in rather than to nothing (see
+# _entry_options below): a value that fails its own check is masked exactly like an
+# unknown key, because it did not come from the form this whitelist trusts and nothing
+# else vouches for what it holds.
+_KNOWN_OPTIONS: dict[str, Callable[[object], bool]] = {
+    CONF_ENABLE_DEBUG: lambda value: isinstance(value, bool),
+    CONF_ENABLE_EXPERIMENTAL: lambda value: isinstance(value, bool),
+    CONF_ENABLE_MQTT_DEBUG: lambda value: isinstance(value, bool),
+    CONF_HW_COLD_INLET_TEMP: _is_cold_inlet,
+}
 
 
 def _entry_options(options: Mapping) -> dict:
@@ -3180,17 +3204,20 @@ def _entry_options(options: Mapping) -> dict:
     other mappings in the dump, so two downloads of the same install differ only
     where the install does.
 
-    Admitting a key admits a SHAPE with it. What makes these three safe to print
-    is not their names but the fact that the Configure screen coerces each to a
-    bool before storing it (config_flow.py: `bool(user_input.get(...))`), so a
-    string under `enable_debug` was not written by the form this whitelist
-    trusts, and nothing vouches for what it holds. It is masked like any
-    stranger, and the name still reports that the install carries it.
+    Admitting a key admits a SHAPE with it, which is why `_KNOWN_OPTIONS` maps each
+    name to a check rather than being a bare set. What makes the three toggles safe to
+    print is not their names but the fact that the Configure screen coerces each to a
+    bool before storing it (config_flow.py: `bool(user_input.get(...))`), so a string
+    under `enable_debug` was not written by the form this whitelist trusts. The mains
+    temperature is the same argument in numbers: the form stores a float inside the
+    range its selector offers (config_flow._cold_inlet), so a string, a bool or a
+    figure outside those bounds did not come from the form either. Any of them is
+    masked like a stranger, and the name still reports that the install carries it.
     """
     return {
         key: (
             options[key]
-            if key in _KNOWN_OPTIONS and isinstance(options[key], bool)
+            if (check := _KNOWN_OPTIONS.get(key)) is not None and check(options[key])
             else _REDACTED
         )
         for key in sorted(options, key=str)

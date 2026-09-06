@@ -67,6 +67,8 @@ from .const import (
     CONF_ENABLE_DEBUG,
     CONF_ENABLE_EXPERIMENTAL,
     CONF_ENABLE_MQTT_DEBUG,
+    CONF_HW_COLD_INLET_TEMP,
+    DEFAULT_HW_COLD_INLET_TEMP,
     AC_ATTR_CO2,
     AC_ATTR_COMPRESSOR_FREQ,
     AC_ATTR_CURRENT_TEMP,
@@ -119,11 +121,15 @@ from .hw_values import (
     HW_ACTIONS,
     HW_HEAT_SOURCES,
     HW_SOURCES,
+    HW_TANK_VOLUME_ATTR,
+    HW_TEMP_ATTR,
+    HW_USABLE_MIX_TEMP,
     HW_WATER_LEVEL_ATTR,
     hw_action,
     hw_eco_schedule,
     hw_heat_source,
     hw_time,
+    hw_usable_hot_water,
     hw_water_level,
     hw_weekday,
 )
@@ -1834,6 +1840,19 @@ async def async_setup_entry(
         ):
             entities.append(HonMeanWaterConsumption(coordinator, appliance_id))
             created.append("mean_water_consumption")
+        # Usable hot water: the litres the tank can still deliver, from its volume, its
+        # temperature and the configured mains temperature. Water heaters only -- `temp`
+        # is a WASH temperature on half the other types, and multiplying a wash setpoint
+        # by a tank volume would be nonsense. Gated on BOTH device readings: a model that
+        # does not publish its own volume gets no entity rather than a figure resting on
+        # a guessed tank.
+        if (
+            app_type in (APPLIANCE_HW, APPLIANCE_WH)
+            and HW_TANK_VOLUME_ATTR in attributes
+            and HW_TEMP_ATTR in attributes
+        ):
+            entities.append(HonHwUsableHotWater(coordinator, appliance_id, entry))
+            created.append("usable_hot_water")
         # Per-zone remaining cooking time: the hob reports it as an hour half and
         # a minute half, and neither alone is a duration anyone can read. Gated on
         # BOTH halves, per zone, so a hob reporting three zones gets three.
@@ -2171,6 +2190,70 @@ class HonMeanWaterConsumption(HonBaseEntity, SensorEntity):
         if denom <= 0:
             return None
         return round(water / denom, 2)
+
+
+class HonHwUsableHotWater(HonBaseEntity, SensorEntity):
+    """Litres of 40 C water the tank can still deliver -- the gauge the appliance lacks.
+
+    DERIVED from three inputs, so it cannot be a description-table row (those read a
+    single attr_key): the tank's volume, its temperature, and the household's mains
+    temperature -- and the third is not a device reading at all, it comes from the config
+    entry's options, which a value_fn cannot see either.
+
+    WHY IT EXISTS. `sensor.<device>_hot_water_level` is the appliance's own gauge, and
+    that gauge is min(12, ceil(12 * temp / tempSel)) -- twelve steps OF THE SETPOINT,
+    computed from two readings Home Assistant already has (the evidence is in hw_values).
+    A tank that lives near its setpoint therefore reads 100% or 91.7% and nothing else,
+    for days at a time, and the step it does take says only that the water cooled by a
+    twelfth. This one moves with every degree: 10 litres per degree on a 250 L tank with
+    15 C mains (volume / (40 - mains), so 17 where the mains run at 25 C), in a unit that
+    answers the actual question ("is there another shower in there?").
+
+    The mains temperature is read LIVE on every state write, not latched at setup, so
+    changing it in the options takes effect on the next refresh instead of needing a
+    reload of the whole entry.
+    """
+
+    _attr_translation_key = "usable_hot_water"
+    _attr_icon = "mdi:shower"
+    # No device_class, for the same reason as HonMeanWaterConsumption above: in the
+    # volume family only VOLUME_STORAGE ("amount currently stored in a container") allows
+    # MEASUREMENT, and this figure deliberately EXCEEDS what the container holds --
+    # blending 250 litres at 59 C down to 40 C yields 440 of them. The litre unit and the
+    # long-term statistics stay; the icon is set above.
+    _attr_native_unit_of_measurement = UnitOfVolume.LITERS
+    _attr_state_class = SensorStateClass.MEASUREMENT
+
+    def __init__(self, coordinator, appliance_id: str, entry: ConfigEntry) -> None:
+        super().__init__(coordinator, appliance_id)
+        self._entry = entry
+        self._attr_unique_id = f"{appliance_id}_usable_hot_water"
+
+    @property
+    def _cold_inlet(self) -> float:
+        """The configured mains temperature, defaulted exactly as the options form does."""
+        try:
+            return float(self._entry.options.get(CONF_HW_COLD_INLET_TEMP))
+        except (TypeError, ValueError):
+            return DEFAULT_HW_COLD_INLET_TEMP
+
+    @property
+    def native_value(self):
+        return hw_usable_hot_water(self._get_attr, self._cold_inlet)
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        """The three inputs behind the figure, so it can be checked instead of trusted.
+
+        An estimate whose assumptions are invisible is one nobody can argue with, and the
+        mains temperature in particular is a SETTING rather than a measurement: a number
+        that looks wrong here is almost always a number computed from the wrong one.
+        """
+        return {
+            "cold_inlet_temperature": self._cold_inlet,
+            "mixed_temperature": HW_USABLE_MIX_TEMP,
+            "tank_volume": self._get_attr(HW_TANK_VOLUME_ATTR),
+        }
 
 
 class HonHobZoneRemainingTime(HonBaseEntity, SensorEntity):

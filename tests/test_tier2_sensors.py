@@ -1836,5 +1836,118 @@ class HeatPumpHeatingStatusSensorsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(values["heat_source"], hw_heat_source(get_attr))
 
 
+class UsableHotWaterEntityTest(unittest.IsolatedAsyncioTestCase):
+    """The litres-at-40 C sensor as an ENTITY: when it exists, and what it publishes.
+
+    The arithmetic itself is covered in test_sensor_per_type; what is at stake here is
+    that it never appears on an appliance whose readings do not mean what it needs
+    (`temp` is a WASH temperature on a washing machine) and never rests on a tank volume
+    the device did not report.
+    """
+
+    SHADOW = {"productVolume": "250", "temp": "59", "remainingWaterLevel": "12"}
+
+    @staticmethod
+    def _cold(value):
+        from custom_components.addhon.const import CONF_HW_COLD_INLET_TEMP
+
+        return {CONF_HW_COLD_INLET_TEMP: value}
+
+    async def _entity(self, app_type="HW", attributes=None, options=None):
+        added = await _build_sensors(
+            app_type, dict(self.SHADOW if attributes is None else attributes), options
+        )
+        found = [e for e in added if getattr(e, "_attr_translation_key", None) == "usable_hot_water"]
+        return found[0] if found else None
+
+    async def test_a_heat_pump_that_reports_its_tank_gets_the_sensor(self) -> None:
+        entity = await self._entity()
+        self.assertIsNotNone(entity)
+        self.assertEqual("x-1_usable_hot_water", entity._attr_unique_id)
+
+    async def test_a_plain_water_heater_gets_it_too(self) -> None:
+        self.assertIsNotNone(await self._entity("WH"))
+
+    async def test_a_model_that_does_not_report_its_volume_gets_nothing(self) -> None:
+        # Better no entity than a figure resting on a guessed tank.
+        self.assertIsNone(await self._entity(attributes={"temp": "59"}))
+
+    async def test_a_model_that_does_not_report_its_temperature_gets_nothing(self) -> None:
+        self.assertIsNone(await self._entity(attributes={"productVolume": "250"}))
+
+    async def test_a_washing_machine_never_gets_it(self) -> None:
+        # A washer reports `temp` too -- it is the WASH temperature, and multiplying it
+        # by a tank volume would be arithmetic on two unrelated numbers.
+        self.assertIsNone(await self._entity("WM"))
+
+    async def test_the_value_uses_the_configured_mains_temperature(self) -> None:
+        entity = await self._entity(options=self._cold(25.0))
+        self.assertEqual(567.0, entity.native_value)
+
+    async def test_an_unconfigured_install_uses_the_documented_default(self) -> None:
+        from custom_components.addhon.const import DEFAULT_HW_COLD_INLET_TEMP
+        from custom_components.addhon.hw_values import hw_usable_hot_water
+
+        entity = await self._entity()
+        self.assertEqual(
+            hw_usable_hot_water(self.SHADOW.get, DEFAULT_HW_COLD_INLET_TEMP),
+            entity.native_value,
+        )
+
+    async def test_an_unusable_stored_option_falls_back_instead_of_raising(self) -> None:
+        # entry.options is copied out of storage unread; a sensor is not the place to
+        # discover that a hand-edited value is a string.
+        from custom_components.addhon.const import DEFAULT_HW_COLD_INLET_TEMP
+        from custom_components.addhon.hw_values import hw_usable_hot_water
+
+        expected = hw_usable_hot_water(self.SHADOW.get, DEFAULT_HW_COLD_INLET_TEMP)
+        for bad in (None, "", "warm", {}):
+            with self.subTest(bad=bad):
+                entity = await self._entity(options=self._cold(bad))
+                self.assertEqual(expected, entity.native_value)
+
+    async def test_the_option_is_read_live_so_no_reload_is_needed(self) -> None:
+        # The value is not latched at setup: editing the Configure screen has to land on
+        # the next refresh, not on the next restart.
+        entity = await self._entity(options=self._cold(15.0))
+        self.assertEqual(440.0, entity.native_value)
+        entity._entry.options.update(self._cold(25.0))
+        self.assertEqual(567.0, entity.native_value)
+
+    async def test_it_publishes_the_three_inputs_behind_the_figure(self) -> None:
+        from custom_components.addhon.hw_values import HW_USABLE_MIX_TEMP
+
+        entity = await self._entity(options=self._cold(22.0))
+        self.assertEqual(
+            {
+                "cold_inlet_temperature": 22.0,
+                "mixed_temperature": HW_USABLE_MIX_TEMP,
+                "tank_volume": "250",
+            },
+            entity.extra_state_attributes,
+        )
+
+    async def test_it_reports_litres_and_records_statistics(self) -> None:
+        entity = await self._entity()
+        self.assertEqual("L", entity._attr_native_unit_of_measurement)
+        self.assertEqual("measurement", str(entity._attr_state_class))
+        # A device_class would either be wrong (the figure exceeds the container) or
+        # forbid MEASUREMENT outright; the icon carries the meaning instead.
+        self.assertIsNone(getattr(entity, "_attr_device_class", None))
+        self.assertTrue(entity._attr_icon)
+
+    async def test_it_stands_next_to_the_appliance_gauge_rather_than_replacing_it(
+        self,
+    ) -> None:
+        # The gauge is what the official app shows; matching the app is worth an entity.
+        keys = {
+            getattr(e, "_attr_translation_key", None)
+            or getattr(getattr(e, "entity_description", None), "key", None)
+            for e in await _build_sensors("HW", dict(self.SHADOW))
+        }
+        self.assertIn("hot_water_level", keys)
+        self.assertIn("usable_hot_water", keys)
+
+
 if __name__ == "__main__":
     unittest.main()

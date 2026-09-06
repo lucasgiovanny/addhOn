@@ -71,16 +71,18 @@
   "options": {
     "step": {
       "init": {
-        "title": "Opções de depuração",
+        "title": "Opções",
         "data": {
           "enable_debug": "Ativar registo de depuração",
           "enable_mqtt_debug": "Ativar depuração MQTT em tempo real",
-          "enable_experimental": "Ativar entidades experimentais"
+          "enable_experimental": "Ativar entidades experimentais",
+          "hw_cold_inlet_temp": "Temperatura da água da rede"
         },
         "data_description": {
           "enable_debug": "Eleva o nível de registo desta integração para DEBUG (início de sessão, descoberta de dispositivos, polling, comandos). Desative para voltar ao nível configurado no Home Assistant. O ruído do MQTT em tempo real continua suprimido, a menos que o respetivo botão esteja ativado.",
           "enable_mqtt_debug": "Torna o canal MQTT em tempo real muito verboso. Normalmente mantenha desativado; cobre apenas o logger MQTT desta integração, não as bibliotecas AWS IoT subjacentes (para essas, use a configuração de logger do Home Assistant).",
-          "enable_experimental": "Adiciona entidades cujo significado se baseia em evidência incompleta: podem estar erradas, ser renomeadas e voltar a desaparecer. Ficam indisponíveis para qualquer leitura que não tenha sido confirmada. Alterar isto recarrega a integração."
+          "enable_experimental": "Adiciona entidades cujo significado se baseia em evidência incompleta: podem estar erradas, ser renomeadas e voltar a desaparecer. Ficam indisponíveis para qualquer leitura que não tenha sido confirmada. Alterar isto recarrega a integração.",
+          "hw_cold_inlet_temp": "Temperatura da água fria à entrada da bomba de calor, em °C. É o único dado de que o sensor “Água quente utilizável” precisa e que o aparelho não consegue reportar, e varia com a estação do ano e com a profundidade da rede. Um valor demasiado baixo subestima os litros disponíveis, pelo que a estimativa peca por defeito."
         }
       }
     }
@@ -550,6 +552,20 @@
       },
       "hot_water_level": {
         "name": "Nível de água quente"
+      },
+      "usable_hot_water": {
+        "name": "Água quente utilizável",
+        "state_attributes": {
+          "cold_inlet_temperature": {
+            "name": "Temperatura da água da rede"
+          },
+          "mixed_temperature": {
+            "name": "Temperatura de referência"
+          },
+          "tank_volume": {
+            "name": "Volume do depósito"
+          }
+        }
       },
       "tank_volume": {
         "name": "Volume do depósito"

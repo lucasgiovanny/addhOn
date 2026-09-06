@@ -75,12 +75,14 @@
         "data": {
           "enable_debug": "Enable debug logging",
           "enable_mqtt_debug": "Enable MQTT realtime debug",
-          "enable_experimental": "Enable experimental entities"
+          "enable_experimental": "Enable experimental entities",
+          "hw_cold_inlet_temp": "Mains water temperature"
         },
         "data_description": {
           "enable_debug": "Raise this integration's log level to DEBUG (sign in, device discovery, polling, commands). Turn off to return to Home Assistant's configured level. MQTT realtime noise stays suppressed unless its own toggle is on.",
           "enable_mqtt_debug": "Make the MQTT realtime channel very verbose. Normally keep this off; it only covers this integration's MQTT logger, not the underlying AWS IoT libraries (use Home Assistant's logger config for those).",
-          "enable_experimental": "Add entities whose meaning is based on incomplete evidence: they may be wrong, may be renamed, and may disappear again. They stay unavailable for any reading that has not been confirmed. Changing this reloads the integration."
+          "enable_experimental": "Add entities whose meaning is based on incomplete evidence: they may be wrong, may be renamed, and may disappear again. They stay unavailable for any reading that has not been confirmed. Changing this reloads the integration.",
+          "hw_cold_inlet_temp": "Temperature of the cold water entering a heat pump water heater, in °C. It is the one figure the “Usable hot water” sensor needs and the appliance cannot report, and it shifts with the season and with how deep the supply runs. Setting it too low understates the litres available, so the estimate errs towards caution."
         }
       }
     }

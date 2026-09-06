@@ -17,6 +17,7 @@ No real Home Assistant install required.
 from __future__ import annotations
 
 import dataclasses
+import math
 import sys
 import types
 import unittest
@@ -193,6 +194,137 @@ class FakeEntry:
         # A real ConfigEntry always exposes options; the platforms read the
         # experimental gate off it.
         self.options = dict(options or {})
+
+
+class HotWaterGaugeEvidenceTest(unittest.TestCase):
+    """What `remainingWaterLevel` actually is, against six days of a live HP250M7C-F9.
+
+    2026-08-31 -> 2026-09-06, 134 polled samples, every one of them matching
+
+        remainingWaterLevel = min(12, ceil(12 * temp / tempSel))
+
+    The 19 rows below are the samples at which the gauge CHANGED, which is where the
+    model can fail: the setpoint moved three times in the window (62.8 -> 65 -> 62.8) and
+    carried the switching threshold with it, so no fixed temperature explains them. That
+    is the whole finding -- the gauge is a re-encoding of two readings Home Assistant
+    already has, not an independent measurement -- and it is what HW_WATER_LEVEL_FULL
+    rests on: twelve steps, one part in twelve of the SETPOINT.
+    """
+
+    # (water temperature, setpoint, percentage the integration reported)
+    OBSERVED = (
+        (59.0, 62.8, 100.0), (57.0, 62.8, 91.7), (58.0, 62.8, 100.0),
+        (57.0, 62.8, 91.7), (58.0, 62.8, 100.0), (60.0, 62.8, 100.0),
+        (57.0, 62.8, 91.7), (60.0, 65.0, 100.0), (62.0, 65.0, 100.0),
+        (59.0, 65.0, 91.7), (60.0, 65.0, 100.0), (62.0, 62.8, 100.0),
+        (62.0, 62.8, 100.0), (57.0, 62.8, 91.7), (60.0, 65.0, 100.0),
+        (63.0, 65.0, 100.0), (63.0, 65.0, 100.0), (59.0, 65.0, 91.7),
+        (60.0, 65.0, 100.0),
+    )
+
+    @staticmethod
+    def _gauge(temp: float, setpoint: float) -> int:
+        from custom_components.addhon.hw_values import HW_WATER_LEVEL_FULL
+
+        return min(int(HW_WATER_LEVEL_FULL), math.ceil(HW_WATER_LEVEL_FULL * temp / setpoint))
+
+    def test_the_appliance_gauge_is_the_temperature_over_the_setpoint(self) -> None:
+        from custom_components.addhon.hw_values import hw_water_level
+
+        for temp, setpoint, percent in self.OBSERVED:
+            with self.subTest(temp=temp, setpoint=setpoint):
+                self.assertEqual(percent, hw_water_level(self._gauge(temp, setpoint)))
+
+    def test_rounding_and_truncation_both_fail_the_observed_boundary(self) -> None:
+        # 57/62.8 -> 10.89 reads 11 and 58/62.8 -> 11.08 reads 12: `round` gives 11 for
+        # both and `floor` 10 for the first. Only `ceil` fits, and a future refactor that
+        # "tidies" it into round() would silently move every threshold.
+        full = 12.0
+        self.assertEqual(11, math.ceil(full * 57.0 / 62.8))
+        self.assertEqual(12, math.ceil(full * 58.0 / 62.8))
+        self.assertNotEqual(12, round(full * 58.0 / 62.8))
+        self.assertNotEqual(11, math.floor(full * 57.0 / 62.8))
+
+    def test_a_tank_near_its_setpoint_only_ever_shows_two_values(self) -> None:
+        """Why the usable-litres sensor exists: this is the entire resolution.
+
+        Over six days on a real installation the gauge took exactly two values, because
+        one step is a twelfth OF THE SETPOINT and a tank in service never falls that far.
+        """
+        from custom_components.addhon.hw_values import hw_water_level
+
+        reported = {hw_water_level(self._gauge(t, s)) for t, s, _ in self.OBSERVED}
+        self.assertEqual({100.0, 91.7}, reported)
+
+
+class UsableHotWaterTest(unittest.TestCase):
+    """The litres-at-40 C estimate: arithmetic, and every refusal to guess."""
+
+    def _attrs(self, **overrides):
+        attributes = {"productVolume": "250", "temp": "59"}
+        attributes.update(overrides)
+        return attributes.get
+
+    def test_a_full_tank_mixes_out_to_more_litres_than_it_holds(self) -> None:
+        from custom_components.addhon.hw_values import hw_usable_hot_water
+
+        # 250 * (59 - 15) / (40 - 15). The point of the sensor: blending buys litres.
+        self.assertEqual(440.0, hw_usable_hot_water(self._attrs(), 15.0))
+
+    def test_warmer_mains_water_buys_more_of_it(self) -> None:
+        from custom_components.addhon.hw_values import hw_usable_hot_water
+
+        self.assertEqual(567.0, hw_usable_hot_water(self._attrs(), 25.0))
+
+    def test_every_degree_moves_the_figure(self) -> None:
+        # The whole complaint about the appliance's own gauge: this one is not flat.
+        from custom_components.addhon.hw_values import hw_usable_hot_water
+
+        values = [
+            hw_usable_hot_water(self._attrs(temp=str(t)), 15.0) for t in range(55, 62)
+        ]
+        self.assertEqual(len(values), len(set(values)))
+        self.assertEqual([10.0] * 6, [b - a for a, b in zip(values, values[1:])])
+
+    def test_a_tank_below_the_reference_delivers_none_of_it(self) -> None:
+        # Blending cold water into 38 C water only makes it cooler: a fraction of the
+        # tank would be claiming litres nobody can shower in.
+        from custom_components.addhon.hw_values import hw_usable_hot_water
+
+        self.assertEqual(0.0, hw_usable_hot_water(self._attrs(temp="38"), 15.0))
+
+    def test_a_tank_exactly_at_the_reference_delivers_its_own_volume(self) -> None:
+        from custom_components.addhon.hw_values import hw_usable_hot_water
+
+        self.assertEqual(250.0, hw_usable_hot_water(self._attrs(temp="40"), 15.0))
+
+    def test_an_unreported_volume_is_never_guessed(self) -> None:
+        from custom_components.addhon.hw_values import hw_usable_hot_water
+
+        for missing in ({}.get, self._attrs(productVolume=None), self._attrs(productVolume="0")):
+            with self.subTest(missing=missing):
+                self.assertIsNone(hw_usable_hot_water(missing, 15.0))
+
+    def test_an_unreported_temperature_is_never_guessed(self) -> None:
+        from custom_components.addhon.hw_values import hw_usable_hot_water
+
+        self.assertIsNone(hw_usable_hot_water(self._attrs(temp=None), 15.0))
+        self.assertIsNone(hw_usable_hot_water(self._attrs(temp="warm"), 15.0))
+
+    def test_mains_at_or_above_the_reference_reports_nothing_rather_than_dividing(
+        self,
+    ) -> None:
+        # 40 C mains would divide by zero; above it the sign flips and the estimate
+        # would grow as the tank COOLED.
+        from custom_components.addhon.hw_values import hw_usable_hot_water
+
+        self.assertIsNone(hw_usable_hot_water(self._attrs(), 40.0))
+        self.assertIsNone(hw_usable_hot_water(self._attrs(), 45.0))
+
+    def test_a_comma_decimal_from_the_cloud_still_parses(self) -> None:
+        from custom_components.addhon.hw_values import hw_usable_hot_water
+
+        self.assertEqual(440.0, hw_usable_hot_water(self._attrs(temp="59,0"), 15.0))
 
 
 class HeatPumpWaterHeaterTest(unittest.TestCase):

@@ -84,6 +84,7 @@ from .hon_commands import (
 from .hw_values import (
     HW_MACH_MODE_ATTR,
     HW_POWER_ATTR,
+    HW_TEMP_ATTR,
     HW_WATER_LEVEL_ATTR,
     hw_action,
     hw_heat_source,
@@ -122,8 +123,8 @@ HW_ON_OFF_PARAM = HW_POWER_ATTR
 HW_ON_OFF_COMMANDS = ("startProgram", "settings", "setParameters")
 
 # Current water temperature in the cloud shadow (same attribute the `water_temp` sensor
-# reads).
-HW_CURRENT_TEMP_ATTR = "temp"
+# reads, and the one the usable-litres estimate is built on -- hence the shared literal).
+HW_CURRENT_TEMP_ATTR = HW_TEMP_ATTR
 
 # Device program code -> Home Assistant's STANDARD water_heater operation state.
 #

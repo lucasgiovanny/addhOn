@@ -75,12 +75,14 @@
         "data": {
           "enable_debug": "Abilita log di debug",
           "enable_mqtt_debug": "Abilita debug MQTT realtime",
-          "enable_experimental": "Abilita entità sperimentali"
+          "enable_experimental": "Abilita entità sperimentali",
+          "hw_cold_inlet_temp": "Temperatura acqua di rete"
         },
         "data_description": {
           "enable_debug": "Porta il livello di log dell'integrazione a DEBUG (accesso, rilevamento dispositivi, polling, comandi). Disattiva per tornare al livello configurato in Home Assistant. Il rumore MQTT realtime resta silenziato a meno che non attivi il suo toggle.",
           "enable_mqtt_debug": "Rende molto verboso il canale MQTT realtime. Di norma tienilo disattivato; copre solo il logger MQTT di questa integrazione, non le librerie AWS IoT sottostanti (per quelle usa la configurazione logger di Home Assistant).",
-          "enable_experimental": "Aggiunge entità il cui significato si basa su indizi incompleti: possono essere sbagliate, cambiare nome o sparire. Restano non disponibili per ogni lettura non confermata. Cambiare questa opzione ricarica l'integrazione."
+          "enable_experimental": "Aggiunge entità il cui significato si basa su indizi incompleti: possono essere sbagliate, cambiare nome o sparire. Restano non disponibili per ogni lettura non confermata. Cambiare questa opzione ricarica l'integrazione.",
+          "hw_cold_inlet_temp": "Temperatura dell'acqua fredda in ingresso allo scaldacqua a pompa di calore, in °C. È l'unico dato di cui il sensore “Acqua calda utilizzabile” ha bisogno e che l'apparecchio non può riportare, e cambia con la stagione e con la profondità dell'impianto. Un valore troppo basso sottostima i litri disponibili, quindi la stima resta prudente."
         }
       }
     }
@@ -663,6 +665,20 @@
       },
       "hot_water_level": {
         "name": "Livello acqua calda"
+      },
+      "usable_hot_water": {
+        "name": "Acqua calda utilizzabile",
+        "state_attributes": {
+          "cold_inlet_temperature": {
+            "name": "Temperatura acqua di rete"
+          },
+          "mixed_temperature": {
+            "name": "Temperatura di riferimento"
+          },
+          "tank_volume": {
+            "name": "Volume serbatoio"
+          }
+        }
       },
       "tank_volume": {
         "name": "Volume serbatoio"

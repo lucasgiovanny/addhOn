@@ -10,10 +10,53 @@ report different numbers for the same reading -- there is one calibration, in on
 """
 from __future__ import annotations
 
+# Current water temperature in the cloud shadow (the reading the `water_temp` sensor and
+# the water_heater entity both show). Named here rather than in water_heater.py because
+# the derivation below reads it: one literal, one meaning.
+HW_TEMP_ATTR = "temp"
+
+# --- the hot-water gauge -----------------------------------------------------
+#
 # `remainingWaterLevel` is a 0..12 gauge, NOT a percentage: the real HP250M7C-F9 reports
 # 12 while the official app shows 100% (one-point calibration; 0 -> 0%).
+#
+# WHAT THE GAUGE ACTUALLY IS, ground-truthed on six days of a live HP250M7C-F9
+# (2026-08-31 -> 2026-09-06, 134 polled samples): the appliance does not measure it. It
+# derives it from the two numbers it already reports, as
+#
+#     remainingWaterLevel = min(12, ceil(12 * temp / tempSel))
+#
+# 134 of 134 samples match, with no exception, across three setpoint changes
+# (62.8 -> 65 -> 62.8) that carried the switching THRESHOLD with them: the gauge read 11
+# at temp/tempSel = 0.908 and 12 at 0.924 whatever the absolute temperatures were, which
+# is why no fixed temperature explains it. `round` and `floor` both miss that boundary
+# (10.89 -> 11 and 11.08 -> 12 is only ceil).
+#
+# Two consequences, and together they are why hw_usable_hot_water exists:
+#   - the gauge carries NO information the temperature does not already carry. It is not
+#     a tank-stratification measurement, not a litre count, not a draw-off model;
+#   - its resolution is one part in twelve OF THE SETPOINT, so a tank sitting anywhere
+#     above 92% of its setpoint reads a flat 100% for days on end. A real installation
+#     only ever sees 100% and 91.7%.
+#
+# It is still exposed, unchanged and still enabled: it is the figure the official app
+# shows, and matching the app is worth an entity. It is simply not the reading that
+# answers "how much hot water have I got left".
 HW_WATER_LEVEL_ATTR = "remainingWaterLevel"
 HW_WATER_LEVEL_FULL = 12.0
+
+
+def _as_float(raw) -> float | None:
+    """A shadow reading as a float, or None when absent/non-numeric (never a guess).
+
+    Accepts the comma decimal separator some locales put in the cloud payload.
+    """
+    if raw is None:
+        return None
+    try:
+        return float(str(raw).replace(",", "."))
+    except (TypeError, ValueError):
+        return None
 
 
 def hw_water_level(raw) -> float | None:
@@ -23,13 +66,64 @@ def hw_water_level(raw) -> float | None:
     nonsensical percentage; a reading below 0 is passed through rather than clamped,
     because it would mean the calibration itself is wrong and hiding that helps nobody.
     """
-    if raw is None:
-        return None
-    try:
-        value = float(str(raw).replace(",", "."))
-    except (TypeError, ValueError):
+    value = _as_float(raw)
+    if value is None:
         return None
     return min(100.0, round(value * 100.0 / HW_WATER_LEVEL_FULL, 1))
+
+
+# --- usable hot water --------------------------------------------------------
+#
+# The reading the gauge above cannot give: how much hot water is actually left, as a
+# number that MOVES. Derived from the tank's own two facts -- its volume (`productVolume`,
+# 250 on the HP250M7C-F9) and its temperature -- plus the one fact the appliance has no
+# way to know, the temperature of the mains water feeding it.
+#
+# Reported in litres AT A REFERENCE MIXED TEMPERATURE, which is how a storage tank's
+# usable output is measured everywhere else: EN 16147 rates a heat pump water heater by
+# the litres of 40 C water it can deliver in one draw (its "V40"), and 40 C is also about
+# what a hot shower runs at. So the number reads as "litres of shower left", and a 250 L
+# tank at 59 C with 15 C mains carries 440 of them.
+#
+# The tank volume is NEVER assumed: a model that does not report `productVolume` gets no
+# entity at all rather than an estimate built on a guessed tank.
+HW_TANK_VOLUME_ATTR = "productVolume"
+HW_USABLE_MIX_TEMP = 40.0
+
+
+def hw_usable_hot_water(get_attr, cold_inlet: float) -> float | None:
+    """Litres of HW_USABLE_MIX_TEMP water the tank can still deliver, or None.
+
+    An energy balance on a fully mixed tank: blending `volume` litres at `temp` down with
+    mains water at `cold_inlet` yields
+
+        volume * (temp - cold_inlet) / (HW_USABLE_MIX_TEMP - cold_inlet)
+
+    litres at the mixed temperature -- more litres than the tank holds, which is the
+    point: that is what mixing buys. Below the mixed temperature the tank cannot deliver
+    it at all (adding cold water only makes it cooler), so that reads a flat 0 instead of
+    a fraction of the tank, which would claim water nobody can shower in.
+
+    None -- never a guess -- when the appliance reports no tank volume or no temperature,
+    when the volume is not positive, or when the configured mains temperature is at or
+    above the mixed one (there would be nothing to blend, and the division would blow up).
+
+    ASSUMES A FULLY MIXED TANK, which a real one is not. A tank stratifies: right after a
+    draw the top is hot and the bottom is cold, and the single `temp` probe reads the
+    layer it sits in. The estimate is therefore at its most generous exactly when the tank
+    has just been drawn down -- it is a planning figure, not a meter. Its inputs are
+    published as attributes so the arithmetic can be checked rather than trusted.
+    """
+    volume = _as_float(get_attr(HW_TANK_VOLUME_ATTR))
+    temp = _as_float(get_attr(HW_TEMP_ATTR))
+    if volume is None or temp is None or volume <= 0:
+        return None
+    span = HW_USABLE_MIX_TEMP - cold_inlet
+    if span <= 0:
+        return None
+    if temp < HW_USABLE_MIX_TEMP:
+        return 0.0
+    return float(round(volume * (temp - cold_inlet) / span))
 
 
 # --- scheduled vacation ------------------------------------------------------

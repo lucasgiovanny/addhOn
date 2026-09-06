@@ -172,6 +172,23 @@ CONF_ENABLE_MQTT_DEBUG = "enable_mqtt_debug"
 # _async_options_updated in __init__). Entity unique IDs never encode the support
 # level, so an experimental entity can be promoted without changing identity.
 CONF_ENABLE_EXPERIMENTAL = "enable_experimental"
+# Fourth entry on the same screen and the only NUMERIC one: the temperature of the mains
+# water feeding a heat pump water heater, in degrees Celsius. It is the one input the
+# usable-hot-water estimate needs and the appliance has no way to report -- see
+# hw_values.hw_usable_hot_water. Per config entry rather than per appliance: a household
+# has one incoming main. It changes a VALUE, not which entities exist, so it needs no
+# reload -- the sensor reads it live and the new figure lands on the next refresh.
+CONF_HW_COLD_INLET_TEMP = "hw_cold_inlet_temp"
+# A cool-temperate mains default (northern Europe sits near it year round). Deliberately
+# on the low side: understating the mains temperature UNDERSTATES the litres available,
+# so an unconfigured installation errs towards running out rather than towards a promise
+# the tank cannot keep.
+DEFAULT_HW_COLD_INLET_TEMP = 15.0
+# Bounds offered on the options form. Mains water is liquid, and blending it has to be
+# able to REACH the reference mixed temperature (hw_values.HW_USABLE_MIX_TEMP, 40 C), so
+# 35 leaves headroom while keeping the division well away from zero.
+HW_COLD_INLET_MIN = 1.0
+HW_COLD_INLET_MAX = 35.0
 # Temporary config-flow field. It enables one bounded sign-in trace and is stripped
 # before credentials are validated or persisted.
 CONF_AUTH_DIAGNOSTICS = "auth_diagnostics"

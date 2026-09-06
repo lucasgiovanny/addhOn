@@ -236,6 +236,82 @@ Operation modes in Home Assistant are `heat_pump` (the device's `auto`), `eco`,
 `set_temperature` re-sends `startProgram`, so debounce the triggers (as above) instead of
 following surplus minute by minute.
 
+## How much hot water is left
+
+### The appliance's gauge is the temperature, re-encoded
+
+`remainingWaterLevel` is a **0..12** counter, not a percentage: the unit reports 12 while
+the app shows 100%. *Hot water level* converts it (12 → 100%, 11 → 91.7%, …).
+
+It is not a measurement. Six days of a live HP250M7C-F9 (2026-08-31 → 2026-09-06, **134
+polled samples, 134 matches, no exception**) show the appliance deriving it from two
+readings it already publishes:
+
+```
+remainingWaterLevel = min(12, ceil(12 × temp / tempSel))
+```
+
+The setpoint moved three times inside that window (62.8 → 65 → 62.8) and **carried the
+switching threshold with it** — the gauge stepped down at `temp/tempSel` = 0.908 and back
+up at 0.924, at 57 °C under one setpoint and 59 °C under another — which is what rules out
+any fixed-temperature explanation. `round` and `floor` both miss that boundary; only
+`ceil` fits.
+
+Two consequences:
+
+- the gauge carries **no information the water temperature does not already carry**. It is
+  not tank stratification, not a litre count, not a draw-off model;
+- one step is a twelfth **of the setpoint**, so a tank in normal service never leaves the
+  top two steps. Over those six days the entity reported exactly two values: 100% and
+  91.7%.
+
+It stays exposed and enabled anyway — it is the figure the official app shows, and
+matching the app is worth an entity. It is simply not the reading that answers *how much
+hot water have I got left*.
+
+### *Usable hot water* — the reading that does answer it
+
+A derived sensor (**litres**), from the tank's own two facts plus one setting:
+
+```
+litres at 40 °C = productVolume × (temp − mains) / (40 − mains)
+```
+
+40 °C is how storage tanks are rated everywhere else (EN 16147 measures a heat pump water
+heater's usable output as the litres of 40 °C water it delivers in one draw) and is about
+what a hot shower runs at, so the number reads as *litres of shower left*. A 250 L tank at
+59 °C with 15 °C mains carries **440** of them — more than the tank holds, which is the
+point: that is what mixing buys.
+
+It moves with **every degree**: `volume / (40 − mains)` litres per °C, so 10 L/°C at 15 °C
+mains and 17 L/°C at 25 °C.
+
+| | *Hot water level* | *Usable hot water* |
+|---|---|---|
+| Source | the appliance's own gauge | derived from volume + temperature |
+| Resolution | 12 steps of the setpoint | continuous |
+| Observed over 6 days | 2 distinct values | 1 per degree |
+| Unit | % | litres at 40 °C |
+
+**Set your mains temperature.** *Settings → Devices & services → addhOn → Configure →
+Mains water temperature*, in °C. It is the one input the appliance cannot report, it is
+per account (a household has one incoming main), and it shifts with the season. The
+default is 15 °C, deliberately on the low side: understating the mains understates the
+litres, so an unconfigured install errs towards running out rather than towards a promise
+the tank cannot keep. The sensor reads the setting live — no reload, the new figure lands
+on the next poll.
+
+**The caveat, stated plainly.** The formula assumes a **fully mixed tank**, and a real one
+stratifies: right after a draw the top is hot, the bottom is cold, and the single `temp`
+probe reads the layer it sits in. The estimate is therefore at its most generous exactly
+when the tank has just been drawn down. It is a planning figure, not a meter — which is
+why the sensor publishes its three inputs (`cold_inlet_temperature`, `mixed_temperature`,
+`tank_volume`) as attributes: the arithmetic is there to be checked, not trusted.
+
+The sensor exists only where the appliance reports **both** `productVolume` and `temp`. A
+model that does not publish its own volume gets no entity rather than a figure resting on
+a guessed tank.
+
 ## Energy counters
 
 The counters are `;`-separated period series, not scalars:

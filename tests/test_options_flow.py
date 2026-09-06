@@ -116,6 +116,10 @@ from custom_components.addhon.const import (  # noqa: E402
     CONF_ENABLE_DEBUG,
     CONF_ENABLE_EXPERIMENTAL,
     CONF_ENABLE_MQTT_DEBUG,
+    CONF_HW_COLD_INLET_TEMP,
+    DEFAULT_HW_COLD_INLET_TEMP,
+    HW_COLD_INLET_MAX,
+    HW_COLD_INLET_MIN,
 )
 
 
@@ -194,13 +198,14 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(defaults[CONF_ENABLE_DEBUG], True)
         self.assertEqual(defaults[CONF_ENABLE_MQTT_DEBUG], False)
 
-    async def test_submit_stores_all_three_booleans(self) -> None:
+    async def test_submit_stores_the_three_booleans_and_the_temperature(self) -> None:
         flow = _make_options_flow(_FakeEntry())
         result = await flow.async_step_init(
             {
                 CONF_ENABLE_DEBUG: True,
                 CONF_ENABLE_MQTT_DEBUG: False,
                 CONF_ENABLE_EXPERIMENTAL: True,
+                CONF_HW_COLD_INLET_TEMP: 22.5,
             }
         )
         self.assertEqual("create_entry", result["type"])
@@ -210,6 +215,7 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
                 CONF_ENABLE_DEBUG: True,
                 CONF_ENABLE_MQTT_DEBUG: False,
                 CONF_ENABLE_EXPERIMENTAL: True,
+                CONF_HW_COLD_INLET_TEMP: 22.5,
             },
             flow.calls["create"]["data"],
         )
@@ -222,8 +228,58 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
                 CONF_ENABLE_DEBUG: False,
                 CONF_ENABLE_MQTT_DEBUG: False,
                 CONF_ENABLE_EXPERIMENTAL: False,
+                CONF_HW_COLD_INLET_TEMP: DEFAULT_HW_COLD_INLET_TEMP,
             },
             flow.calls["create"]["data"],
+        )
+
+    async def test_an_unusable_temperature_falls_back_instead_of_failing_the_save(
+        self,
+    ) -> None:
+        """The two debug toggles must never be held hostage by a bad number.
+
+        A rejected options form takes the WHOLE screen down with it, so a value the
+        selector could not have produced -- a string, or one outside its own bounds --
+        becomes the default rather than an error.
+        """
+        for bad in ("", "warm", None, HW_COLD_INLET_MIN - 1, HW_COLD_INLET_MAX + 1):
+            with self.subTest(bad=bad):
+                flow = _make_options_flow(_FakeEntry())
+                await flow.async_step_init(
+                    {CONF_ENABLE_DEBUG: True, CONF_HW_COLD_INLET_TEMP: bad}
+                )
+                data = flow.calls["create"]["data"]
+                self.assertEqual(
+                    DEFAULT_HW_COLD_INLET_TEMP, data[CONF_HW_COLD_INLET_TEMP]
+                )
+                self.assertEqual(True, data[CONF_ENABLE_DEBUG])
+
+    async def test_a_string_from_the_form_is_stored_as_a_number(self) -> None:
+        # A selector can hand back its value as text; the sensor divides by it.
+        flow = _make_options_flow(_FakeEntry())
+        await flow.async_step_init({CONF_HW_COLD_INLET_TEMP: "18"})
+        self.assertEqual(18.0, flow.calls["create"]["data"][CONF_HW_COLD_INLET_TEMP])
+
+    async def test_the_temperature_default_reflects_a_saved_value(self) -> None:
+        vol = sys.modules["voluptuous"]
+        if not getattr(vol, "_addhon_capturing", False):
+            self.skipTest("real voluptuous: schema default not introspected")
+        flow = _make_options_flow(_FakeEntry({CONF_HW_COLD_INLET_TEMP: 24.0}))
+        result = await flow.async_step_init(None)
+        defaults = {req.key: req.default for req in result["data_schema"]}
+        self.assertEqual(24.0, defaults[CONF_HW_COLD_INLET_TEMP])
+
+    async def test_the_temperature_field_offers_the_default_when_never_saved(
+        self,
+    ) -> None:
+        vol = sys.modules["voluptuous"]
+        if not getattr(vol, "_addhon_capturing", False):
+            self.skipTest("real voluptuous: schema default not introspected")
+        flow = _make_options_flow(_FakeEntry())
+        result = await flow.async_step_init(None)
+        defaults = {req.key: req.default for req in result["data_schema"]}
+        self.assertEqual(
+            DEFAULT_HW_COLD_INLET_TEMP, defaults[CONF_HW_COLD_INLET_TEMP]
         )
 
     async def test_experimental_defaults_to_false_on_the_form(self) -> None:

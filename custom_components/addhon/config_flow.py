@@ -15,6 +15,9 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.selector import (
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
@@ -26,7 +29,11 @@ from .const import (
     CONF_ENABLE_DEBUG,
     CONF_ENABLE_EXPERIMENTAL,
     CONF_ENABLE_MQTT_DEBUG,
+    CONF_HW_COLD_INLET_TEMP,
+    DEFAULT_HW_COLD_INLET_TEMP,
     DOMAIN,
+    HW_COLD_INLET_MAX,
+    HW_COLD_INLET_MIN,
 )
 from .error_codes import (
     MFA_CODE_INVALID,
@@ -80,6 +87,21 @@ def _redact_email(email: str | None) -> str | None:
 # `str` shows it on screen while it is typed. One instance, reused by both the
 # user and the reauth schema (selectors are stateless).
 _PASSWORD_SELECTOR = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
+
+# Mains-water temperature field of the options screen. A BOX rather than a slider: the
+# figure is one a user reads off a thermometer or a water bill, not one to hunt for by
+# dragging, and the box shows the unit next to it. Bounded by the constants so the
+# estimate can never be asked to divide by a mains temperature at or above the reference
+# mixed one.
+_COLD_INLET_SELECTOR = NumberSelector(
+    NumberSelectorConfig(
+        min=HW_COLD_INLET_MIN,
+        max=HW_COLD_INLET_MAX,
+        step=0.5,
+        mode=NumberSelectorMode.BOX,
+        unit_of_measurement="°C",
+    )
+)
 
 
 def _step_user_data_schema(auth_diagnostics: bool = False) -> vol.Schema:
@@ -612,7 +634,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class OptionsFlowHandler(config_entries.OptionsFlow):
-    """Integration options: two independent debug toggles plus experimental features.
+    """Integration options: two debug toggles, experimental features, mains temperature.
 
     HA 2024.12.0+: do NOT set self.config_entry in __init__ (deprecated and
     injected automatically). The defaults are read from self.config_entry.options
@@ -625,6 +647,13 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
     The submitted payload REPLACES entry.options wholesale, so it is built on top of
     the current mapping: an option key this screen does not render (added by a newer
     build, or no longer shown) must survive a save instead of being dropped.
+
+    hw_cold_inlet_temp is the odd one out: it is neither a toggle nor an entity-set
+    change but a NUMBER the usable-hot-water sensor reads live on every refresh, so it
+    needs neither the debug re-apply nor a reload -- which is why _entry_opts in
+    __init__ deliberately does not watch it. A non-numeric or out-of-range submission
+    falls back to the default rather than failing the save: the selector already bounds
+    the field, and a rejected options form would take the two debug toggles down with it.
     """
 
     async def async_step_init(
@@ -642,6 +671,9 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     ),
                     CONF_ENABLE_EXPERIMENTAL: bool(
                         user_input.get(CONF_ENABLE_EXPERIMENTAL, False)
+                    ),
+                    CONF_HW_COLD_INLET_TEMP: _cold_inlet(
+                        user_input.get(CONF_HW_COLD_INLET_TEMP)
                     ),
                 },
             )
@@ -662,9 +694,32 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                         CONF_ENABLE_EXPERIMENTAL,
                         default=options.get(CONF_ENABLE_EXPERIMENTAL, False),
                     ): bool,
+                    vol.Required(
+                        CONF_HW_COLD_INLET_TEMP,
+                        default=_cold_inlet(options.get(CONF_HW_COLD_INLET_TEMP)),
+                    ): _COLD_INLET_SELECTOR,
                 }
             ),
         )
+
+
+def _cold_inlet(raw: Any) -> float:
+    """A submitted/stored mains temperature as a bounded float, or the default.
+
+    Total on purpose: this value is read back into an options mapping that must always
+    be saveable, so anything unusable -- absent, empty, non-numeric, or outside the
+    range the selector offers -- becomes the default instead of an error. The clamp is
+    what keeps hw_usable_hot_water's guard from ever being the thing a user meets.
+    """
+    if raw is None or raw == "":
+        return DEFAULT_HW_COLD_INLET_TEMP
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_HW_COLD_INLET_TEMP
+    if not HW_COLD_INLET_MIN <= value <= HW_COLD_INLET_MAX:
+        return DEFAULT_HW_COLD_INLET_TEMP
+    return value
 
 
 class _CodedFlowError(HomeAssistantError):
