@@ -20,6 +20,8 @@ from datetime import datetime, timedelta
 from time import monotonic
 from typing import Any, Optional
 
+from ...command_diagnostics import observe_shadow_read
+from ..catalog_repository import CommandCatalogRepository
 from ..helpers import parse_cloud_timestamp
 from .appliances import registry as _native_appliances
 from .attributes import HonAttribute
@@ -43,11 +45,23 @@ class HonAppliance:
     # recover a dead one promptly.
     _REALTIME_LIVENESS_TTL = 300  # seconds
 
-    def __init__(self, api: Any, info: dict[str, Any], zone: int = 0) -> None:
+    def __init__(
+        self,
+        api: Any,
+        info: dict[str, Any],
+        zone: int = 0,
+        *,
+        catalog_repository: CommandCatalogRepository | None = None,
+    ) -> None:
         if attributes := info.get("attributes"):
             info["attributes"] = {v["parName"]: v["parValue"] for v in attributes}
         self._info: dict[str, Any] = info
         self._api = api
+        self._catalog_repository = (
+            catalog_repository
+            if catalog_repository is not None
+            else CommandCatalogRepository(None, "en")
+        )
         self._appliance_model: dict[str, Any] = {}
         self._commands: dict[str, HonCommand] = {}
         self._statistics: dict[str, Any] = {}
@@ -56,6 +70,7 @@ class HonAppliance:
         self._additional_data: dict[str, Any] = {}
         self._command_history: list[dict[str, Any]] = []
         self._command_payload: dict[str, str] = {}
+        self._history_recovery: dict[str, str] = {}
         self._last_update: Optional[datetime] = None
         self._default_setting = HonParameter("", {}, "")
         self._connection = (
@@ -196,17 +211,25 @@ class HonAppliance:
     @property
     def command_payload(self) -> dict[str, str]:
         """What the commands payload offered and what became of each entry (see
-        HonCommandLoader.command_payload)."""
+        CommandHydration.command_payload)."""
         return self._command_payload
 
     @property
     def command_history(self) -> list[dict[str, Any]]:
-        """Accepted-command history from the last command load (see HonCommandLoader).
+        """The cloud's `/history` list from the last catalog load, verbatim.
 
-        Refreshed only when the commands are loaded, not on every poll: it is a schema-
-        side record, and the diagnostics dump is its only consumer.
+        Read by the diagnostics dump only. Refreshed when the catalog is loaded (setup
+        or reload), not on every poll.
         """
         return self._command_history
+
+    @property
+    def history_recovery(self) -> dict[str, str]:
+        """{command name: how the last catalog load chose the category it restored}.
+
+        See `CommandHydration.history_recovery`. Read by the diagnostics dump only.
+        """
+        return self._history_recovery
 
     @property
     def zone(self) -> int:
@@ -280,13 +303,15 @@ class HonAppliance:
 
     # --- loading ---
     async def load_commands(self) -> None:
-        command_loader = HonCommandLoader(self.api, self)
-        await command_loader.load_commands()
-        self._commands = command_loader.commands
-        self._additional_data = command_loader.additional_data
-        self._appliance_model = command_loader.appliance_data
-        self._command_history = command_loader.command_history
-        self._command_payload = command_loader.command_payload
+        hydration = await HonCommandLoader(
+            self.api, self, self._catalog_repository
+        ).load_commands()
+        self._commands = hydration.commands
+        self._additional_data = hydration.additional_data
+        self._command_history = hydration.command_history
+        self._history_recovery = hydration.history_recovery
+        self._command_payload = hydration.command_payload
+        self._appliance_model = hydration.appliance_model
         self.sync_params_to_command("settings")
 
     async def load_attributes(self) -> None:
@@ -347,6 +372,14 @@ class HonAppliance:
         self._attributes["available"] = self._connection
         if self._extra:
             self._attributes = self._extra.attributes(self._attributes)
+        # A command the cloud accepted but the device never applied shows up only
+        # here, in the next cloud read (issue #115, O4). Whoever asked for the read
+        # (refresh after the command, poll, fallback) it is judged once, and it only
+        # logs. observe_shadow_read is failure-safe itself; the guard is mqtt.py's.
+        try:
+            observe_shadow_read(self)
+        except Exception:
+            _LOGGER.debug("Delivery check failed", exc_info=True)
 
     async def load_statistics(self) -> None:
         self._statistics = await self.api.load_statistics(self)

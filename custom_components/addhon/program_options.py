@@ -1,9 +1,14 @@
 # Copyright (C) 2026 tis24dev
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Writable program-option controls for the washing group (WM/WD/TD), discussion #35.
+"""Writable program-option controls for the programme group, discussion #35.
 
-The washer/dryer expose start/stop/pause + a program select, but no way to tune the
+The group is ``const.APPLIANCE_PROGRAM_GROUP``: washer, dryer and washer-dryer from the
+start, the dishwasher since issue #106. Nothing in this module is laundry-specific --
+the gate reads the device's ``startProgram`` schema, never its type -- which is why the
+dishwasher needed no change here, only a place in the group and rows in the tables.
+
+These appliances expose start/stop + a program select, but no way to tune the
 program (spin speed, temperature, dry level, extra rinses, delayed start, ...). Those
 options are PARAMETERS of the ``startProgram`` command, not a separate service: the app
 picks a program, overlays the chosen option values and sends ONE ``startProgram`` bundle.
@@ -37,10 +42,21 @@ from homeassistant.exceptions import HomeAssistantError
 
 from .base_entity import HonBaseEntity
 from .client.engine.parameter.range import HonParameterRange
-from .const import DOMAIN, PROGRAM_PARAM_NAMES, PROGRAM_PENDING_OPTIONS
+from .const import (
+    DOMAIN,
+    PROGRAM_PARAM_NAMES,
+    PROGRAM_PENDING_OPTIONS,
+    PROGRAM_PENDING_STORE,
+)
 from .client.engine.exceptions import ApiError
 from .debug_utils import redact_id
-from .hon_commands import get_command, get_commands, param_range, param_values
+from .hon_commands import (
+    SYNTHETIC_CATEGORY,
+    get_command,
+    get_commands,
+    param_range,
+    param_values,
+)
 from .param_rollback import restore_params, snapshot_params
 
 _LOGGER = logging.getLogger(__name__)
@@ -235,7 +251,11 @@ def startprogram_machmode_map(appliance) -> dict[str, str]:
         if not isinstance(params, dict):
             continue
         mach_mode = params.get(MACH_MODE_PARAM)
-        value = getattr(mach_mode, "value", None) if mach_mode is not None else None
+        # The schema's fixed value first: a start or the history recovery can overwrite
+        # the live one in memory (upstream issue #115: vac carrying eco's machMode).
+        value = getattr(mach_mode, "schema_value", None) if mach_mode is not None else None
+        if value is None and mach_mode is not None:
+            value = getattr(mach_mode, "value", None)
         if value is None:
             continue
         code = None
@@ -414,6 +434,64 @@ def is_settable_option(param, drop: tuple[str, ...] = ()) -> bool:
     return len(option_value_set(param, drop)) >= 2
 
 
+# Programme options the app makes mutually exclusive (issue #112): its `MainOptions`
+# press handler, apk2 decomp.txt:4829001-4829094. Turning one ON puts to "0" every other
+# member the programme has with a value other than "0"; turning one OFF touches nothing.
+# The option manager has the same rule over four of these keys (@2638035-2638071); the
+# handler's five are the superset, and it never rewrites a sibling already at "0".
+EXCLUSIVE_OPTION_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset(
+        {"fastMode", "intensiveMode", "energySavingStatus", "strongStatus", "speedUpStatus"}
+    ),
+)
+
+# Where the app hides Keep Fresh on a washer (issue #112), so a Start must not send the
+# user's buffered choice there: on the HQD platform in the check-up and drum-clean
+# programmes (`isCheckUpDrumCleaningCycle`, apk2 decomp.txt:1390244-1390254 and constants
+# @1005478-1005505), and wherever `freshAirStatus` is shown (@1390231-1390243, @1390491).
+_KEEP_FRESH_PARAM = "permanentPressStatus"
+_KEEP_FRESH_HIDDEN_HQD_PROGRAMS = frozenset(
+    {"iot_checkup", "autoclean", "hqd_autoclean", "hqd_checkup"}
+)
+
+
+def keep_fresh_hidden(appliance, command, params: dict) -> bool:
+    """True where the app hides Keep Fresh for the programme `command` carries."""
+    fresh_air = params.get("freshAirStatus") if isinstance(params, dict) else None
+    if fresh_air is not None:
+        # Shown unless it is a fixed "0" (`setVisibility`, apk2 decomp.txt:1394296).
+        if getattr(fresh_air, "typology", None) != "fixed":
+            return True
+        if normalize_code(getattr(fresh_air, "value", None)) not in (None, "0"):
+            return True
+    model = getattr(appliance, "model_attributes", None)
+    platform = model.get("platform") if isinstance(model, dict) else None
+    if str(platform or "").upper() != "HQD":
+        return False
+    name = str(getattr(command, "category", "") or "").rsplit(".", 1)[-1].lower()
+    return name in _KEEP_FRESH_HIDDEN_HQD_PROGRAMS
+
+
+def drop_hidden_keep_fresh(appliance, command, params: dict, options: dict) -> dict:
+    """`options` without Keep Fresh where the app hides it, the parameter back at default.
+
+    The app sends the programme's own value when the option is hidden, so the buffered
+    choice is dropped and a value an earlier Start or the history recovery left on the
+    parameter goes back to the schema's (`reset`)."""
+    if not keep_fresh_hidden(appliance, command, params):
+        return options
+    param = params.get(_KEEP_FRESH_PARAM)
+    reset = getattr(param, "reset", None)
+    if callable(reset):
+        reset()
+    if _KEEP_FRESH_PARAM in options:
+        _LOGGER.debug(
+            "Keep Fresh is hidden by the app in this programme; buffered value dropped"
+        )
+        return {k: v for k, v in options.items() if k != _KEEP_FRESH_PARAM}
+    return options
+
+
 def apply_pending_options(params: dict, options: dict) -> list[str]:
     """Apply buffered option values to a command's parameters (the apply-on-start step).
 
@@ -440,6 +518,52 @@ def apply_pending_options(params: dict, options: dict) -> list[str]:
         applied.append(name)
         _LOGGER.debug("apply_pending_options: applied option '%s'=%s", name, value)
     return applied
+
+
+# The legacy names whose presence in the model `option` makes a dishwasher H-type when the
+# model carries no `optCompatibility` (second branch of `isHType`, decomp.txt:597621).
+_H_TYPE_OPTION_NAMES = ("express", "tabStatus", "extraDry", "hygiene", "intensive")
+
+
+def is_half_load_with_diverter(appliance) -> bool:
+    """True where the hOn app turns the half load into a basket choice (issue #106).
+
+    Mirrors `isHalfLoadWithDiverter` (decomp.txt:4493117-4493162): the model is H-type
+    (`optCompatibility` among its attributes, or all of `_H_TYPE_OPTION_NAMES` in its
+    `option`) AND `hasHalfLoadProOption` (decomp.txt:1762713), i.e. `option` contains
+    "halfLoadPro". The app tests `option` with a substring `includes`, and so does this.
+    There the half-load key opens the basket drawer and the drawer writes both keys
+    (decomp.txt:4518160-4518202), so `halfLoad` is never chosen on its own."""
+    attributes = getattr(appliance, "model_attributes", None)
+    if not isinstance(attributes, dict):
+        return False
+    option = str(attributes.get("option") or "")
+    if "halfLoadPro" not in option:
+        return False
+    if "optCompatibility" in attributes:
+        return True
+    return all(name in option for name in _H_TYPE_OPTION_NAMES)
+
+
+def couple_half_load_to_basket(params) -> str | None:
+    """Set ``halfLoad`` from ``diverterLevel`` the way the app's basket drawer does.
+
+    A basket picked (any code but "0") -> "1", no basket -> "0" (decomp.txt:4518193-4518202;
+    the app sends "1" for "6", both baskets, too). Only for a model where
+    `is_half_load_with_diverter` holds: the caller checks that. Leaves ``params`` alone and
+    returns None when either parameter is missing or when the programme pins ``halfLoad``
+    (a fixed parameter keeps its prescription). Returns the value written otherwise."""
+    if not isinstance(params, dict):
+        return None
+    half_load = params.get("halfLoad")
+    basket = params.get("diverterLevel")
+    if half_load is None or basket is None or not is_settable_option(half_load):
+        return None
+    code = normalize_code(getattr(basket, "value", None))
+    value = "0" if code in (None, "", "0") else "1"
+    half_load.value = value
+    _LOGGER.debug("couple_half_load_to_basket: diverterLevel=%s -> halfLoad=%s", code, value)
+    return value
 
 
 class HonProgramOptionEntity(HonBaseEntity):
@@ -479,18 +603,105 @@ class HonProgramOptionEntity(HonBaseEntity):
             per = {}
             store[self._appliance_id] = per
         per[self._param] = value
+        cleared = self._clear_exclusive_siblings(per, value)
         _LOGGER.debug(
-            "ProgramOption debug: buffered '%s'=%s id=%s param=%s",
+            "ProgramOption debug: buffered '%s'=%s id=%s param=%s cleared=%s",
             redact_id(getattr(self, "_attr_unique_id", None), self._appliance_id)
             or self.__class__.__name__,
             value,
             redact_id(self._appliance_id),
             self._param,
+            cleared,
         )
-        self.async_write_ha_state()
+        if cleared:
+            # The siblings' own entities show the "0" too; this entity rides along.
+            self.coordinator.async_update_listeners()
+        else:
+            self.async_write_ha_state()
+
+    def _clear_exclusive_siblings(self, per: dict, value) -> list[str]:
+        """Buffer "0" for the siblings of an exclusive group this ON turns off."""
+        if normalize_code(value) != "1":
+            return []
+        category = self._selected_category()
+        command = category if category is not None else startprogram_command(self._appliance)
+        params = getattr(command, "parameters", None) if command is not None else None
+        if not isinstance(params, dict):
+            return []
+        cleared: list[str] = []
+        for group in EXCLUSIVE_OPTION_GROUPS:
+            if self._param not in group:
+                continue
+            for name in sorted(group - {self._param}):
+                param = params.get(name)
+                if param is None:
+                    continue
+                raw = per.get(name, getattr(param, "value", None))
+                if normalize_code(raw) in (None, "0"):
+                    continue
+                per[name] = "0"
+                cleared.append(name)
+        return cleared
+
+    def _selected_category(self):
+        """The SELECTED program's category command, or None."""
+        code = self._selected_program_code()
+        if code is None:
+            return None
+        command = startprogram_command(self._appliance)
+        categories = getattr(command, "categories", None) if command is not None else None
+        if not isinstance(categories, dict):
+            return None
+        return categories.get(code)
+
+    def _prescribed_raw(self):
+        """What the SELECTED program prescribes for this option, or None.
+
+        The hOn app shows exactly this: with a program freshly picked from the catalogue
+        its `setValue` falls through to `dictionaryParameter.fixedValue ?? defaultValue`
+        of the selected category (decomp.txt:1778771-1778793), which is
+        ``HonParameter.schema_value``. Reading the category's ``value`` instead would
+        report the user's own past choice as the program's prescription -- three writers
+        leave one in there and nothing resets it (see `schema_value`'s own docstring).
+
+        Three cases answer None, each falling the caller back to the device reading:
+
+        - the program is a FAVOURITE. It IS a saved user configuration, so its VALUE is
+          the prescription and its schema node belongs to the base program. The app
+          agrees: opening a favourite fills `setValue`'s highest-precedence slot
+          (@3617979) instead of reading the schema.
+        - a RULE can write this parameter. The cascade fires when the options are applied
+          at Start, so the wire would carry something else and the display would be a
+          promise the payload does not keep. Measured: rule `spinSpeed <- temp==20 -> 400`
+          with a schema default of 1400. No washing-group catalogue on disk carries a
+          `programRules`, so this is a guard, not a live path (analysis section 9.8).
+        - the schema prescribes nothing, or the category does not declare the option.
+        """
+        category = self._selected_category()
+        if category is None:
+            return None
+        param = self._category_option_param()
+        if param is None:
+            return None
+        if getattr(category, "is_favourite", False):
+            return getattr(param, "value", None)
+        if self._param in (getattr(category, "rule_targets", None) or ()):
+            return None
+        return getattr(param, "schema_value", None)
+
+    def _renderable(self, raw) -> bool:
+        """True if THIS control can display ``raw``; the base control always can.
+
+        A switch is a boolean by construction and never refuses. The select and the number
+        override this: a prescription outside the option map or off the live grid would
+        blank the entity, and an honest device reading beats a blank (analysis 8.5.2 --
+        on the reporter's own dump 34 programs pin `temp` and 93 pin `dirtyLevel`, several
+        to codes the merged control does not offer)."""
+        return True
 
     def _current_raw(self):
-        """Pending value if buffered, else the live device value.
+        """Pending value if buffered, else what the selected program prescribes, else the
+        live device value.
 
         Reads ``_get_attr(param)`` (the direct attribute the device reports) and then
         ``_get_attr("startProgram." + param)`` (startProgram is not shadow-synced into
@@ -498,6 +709,9 @@ class HonProgramOptionEntity(HonBaseEntity):
         pending = self._pending().get(self._param)
         if pending is not None:
             return pending
+        prescribed = self._prescribed_raw()
+        if prescribed is not None and self._renderable(prescribed):
+            return prescribed
         raw = self._get_attr(self._param)
         if raw is not None:
             return raw
@@ -506,16 +720,92 @@ class HonProgramOptionEntity(HonBaseEntity):
     def _active_option_param(self):
         """Resolve this param off the ACTIVE startProgram command's parameters only.
 
-        Program-accurate (and cheap) vs the cached ``_option_param`` (the merged-across-
-        categories superset): selecting a program SWAPS the active ``startProgram`` command,
-        so a per-program range/value must come from the current command, not the merged
-        cache (PR #38 / Greptile P2). Never calls ``available_settings`` (no range
-        enumeration). Returns None if the command/param is absent."""
+        The ACTIVE command is the LAST STARTED program, not the selected one: the category
+        swap happens in button.py at Start, and `HonCommandLoader._set_last_category`
+        re-points it from the command history on every load. Selecting a program in the
+        select writes the pending store and nothing else, so this reflects the user's
+        choice only after they have actually started it. `_selected_option_param` is the
+        program-accurate resolver; this stays as its second-best fallback (it IS the right
+        answer while a cycle runs, when no program is pending).
+
+        Never calls ``available_settings`` (no range enumeration). Returns None if the
+        command/param is absent."""
         command = startprogram_command(self._appliance)
         params = getattr(command, "parameters", None) if command is not None else None
         if isinstance(params, dict):
             return params.get(self._param)
         return None
+
+    def _selected_program_code(self) -> str | None:
+        """The BUFFERED program code -- the one the user has actually picked -- or None.
+
+        ``select.async_select_option`` writes ONLY ``PROGRAM_PENDING_STORE`` (no send, no
+        category swap), so this store is the only place the current choice exists before
+        Start. ``SYNTHETIC_CATEGORY`` is refused: it is the ``{"_": self}`` placeholder a
+        category-less command reports and never a program code."""
+        code = self._coordinator_store(PROGRAM_PENDING_STORE).get(self._appliance_id)
+        if code is None or str(code) in ("", SYNTHETIC_CATEGORY):
+            return None
+        return str(code)
+
+    def _category_option_param(self):
+        """Resolve this param off the SELECTED program's startProgram CATEGORY, or None.
+
+        ``HonCommand.categories`` holds one command object per program, each with its OWN
+        ``parameters`` -- the schema the hOn app itself rebuilds its option set from
+        (``normalize`` @decomp.txt:1773682, see apk/analysis/issue98-99-program-options-
+        and-wd-dry.md). A program that does not expose this option simply has no such key,
+        and one that pins it carries a ``HonParameterFixed``. Cheap: one dict lookup per
+        read, no ``available_settings``, no range enumeration.
+
+        Returns None when nothing is pending, when the program parameter is not
+        category-backed (a ``prCode``-typed enum keys the store by code, not by category
+        name, so the lookup misses), or when the category omits the param."""
+        category = self._selected_category()
+        params = getattr(category, "parameters", None) if category is not None else None
+        if isinstance(params, dict):
+            return params.get(self._param)
+        return None
+
+    def _selected_option_param(self, drop: tuple[str, ...] = ()):
+        """This param as the SELECTED program declares it, else the widest fallback.
+
+        A program IS pending -> its own category, and on failure the merged superset. The
+        active command is deliberately NOT consulted in this branch: it describes the last
+        program STARTED (see ``_active_option_param``), so preferring it over the merged
+        param would answer a question about the selected program with a different
+        program's narrower value set -- the very substitution this resolver exists to
+        remove (PR #103 review, sourcery-ai + greptile).
+
+        NOTHING is pending -> the active command, then the merged superset. Here the
+        active command is the right answer rather than a stale one: with no selection to
+        honour, the program whose category is loaded is what the machine last ran or is
+        running, which is the PR #38 behaviour this preserves.
+
+        A candidate is taken only when it is genuinely SETTABLE there
+        (``is_settable_option``); otherwise the walk falls through to the merged param.
+        That clause is load-bearing and deliberate: a program that pins or omits the
+        option leaves the control on the merged param, keeping the value set it has today
+        instead of degenerating into an empty select or a zero-width number. It does mean
+        the control stays writable with values that program will not take -- HIDING it is
+        issue #98's own request and belongs to the ``available`` gate, a separate and
+        user-visible decision (an unavailable entity breaks the automations that write it)
+        and not something to smuggle in through a resolver. Until then the two outcomes
+        are the documented ones: an absent option is skipped by
+        ``apply_pending_options`` at Start, and a pinned one is refused by the engine
+        setter with ``command_error``. The select narrows a pinned option to its value on
+        top of this (``HonProgramOptionSelect._pinned_choice``, #112), as the app shows it
+        locked; the switch and the number still read this resolver as is.
+
+        ``drop`` is the description's sentinel tuple, passed through so a sentinel-only
+        candidate is not mistaken for a usable one."""
+        if self._selected_program_code() is not None:
+            candidate = self._category_option_param()
+        else:
+            candidate = self._active_option_param()
+        if candidate is not None and is_settable_option(candidate, drop):
+            return candidate
+        return self._option_param
 
     @property
     def available(self) -> bool:

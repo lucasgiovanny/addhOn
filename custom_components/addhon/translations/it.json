@@ -210,14 +210,16 @@
         "state": {
           "ready": "Pronto",
           "washing": "Lavaggio",
-          "phase_skip": "Salto fase",
           "rinsing": "Risciacquo",
           "drying": "Asciugatura",
           "steam": "Vapore",
           "spinning": "Centrifuga",
           "weighing": "Pesatura",
           "rotation_start": "Avvio rotazione",
-          "refresh": "Rinfresco"
+          "refresh": "Rinfresco",
+          "scheduled": "Partenza programmata",
+          "tumbling": "Rotazione cesto",
+          "heating": "Riscaldamento"
         }
       },
       "errors": {
@@ -495,6 +497,18 @@
           "holding": "Mantenimento"
         }
       },
+      "heat_pump_state": {
+        "name": "Stato",
+        "state": {
+          "off": "Spento",
+          "working": "In funzione",
+          "keep_warm": "Mantenimento",
+          "sterilizing": "Sterilizzazione",
+          "scheduled": "Programmato",
+          "error": "Errore",
+          "remote_control_off": "Controllo remoto disattivato"
+        }
+      },
       "filter_life": {
         "name": "Durata Filtro"
       },
@@ -733,6 +747,9 @@
       "child_lock": {
         "name": "Blocco Comandi"
       },
+      "sterilization_running": {
+        "name": "Ciclo anti-legionella"
+      },
       "drum_clean_needed": {
         "name": "Pulizia Cestello"
       },
@@ -752,16 +769,19 @@
         "name": "Preriscaldamento"
       },
       "extra_dry": {
-        "name": "Asciugatura extra"
+        "name": "Asciugatura extra in uso"
       },
       "half_load": {
-        "name": "Mezzo carico"
+        "name": "Mezzo carico in uso"
       },
       "auto_open_door": {
-        "name": "Apertura automatica porta"
+        "name": "Apertura automatica porta in uso"
       },
       "eco_express": {
-        "name": "Eco express"
+        "name": "Eco express in uso"
+      },
+      "keep_fresh": {
+        "name": "Mantieni fresco"
       },
       "night_wash": {
         "name": "Lavaggio notturno"
@@ -954,12 +974,12 @@
       },
       "vacation_active": {
         "name": "Vacanza attiva"
-      },
-      "sterilization_running": {
-        "name": "Ciclo anti-legionella"
       }
     },
     "switch": {
+      "boost": {
+        "name": "Boost"
+      },
       "sleep": {
         "name": "Modalità Notte"
       },
@@ -1035,6 +1055,21 @@
       "good_night": {
         "name": "Buonanotte"
       },
+      "night_wash": {
+        "name": "Buonanotte"
+      },
+      "silent_mode": {
+        "name": "Modalità silenziosa"
+      },
+      "soak_prewash": {
+        "name": "Prelavaggio"
+      },
+      "fast_mode": {
+        "name": "Lavaggio rapido"
+      },
+      "intensive_mode": {
+        "name": "Intensivo"
+      },
       "sterilization": {
         "name": "Sterilizzazione"
       },
@@ -1074,11 +1109,23 @@
       "holiday_mode": {
         "name": "Modalità Vacanza"
       },
-      "boost": {
-        "name": "Boost"
+      "eco_express": {
+        "name": "Eco express"
       },
-      "silent_mode": {
-        "name": "Modalità silenziosa"
+      "half_load": {
+        "name": "Mezzo carico"
+      },
+      "extra_dry": {
+        "name": "Asciugatura extra"
+      },
+      "intensive": {
+        "name": "Intensivo plus"
+      },
+      "auto_open_door": {
+        "name": "Apertura automatica porta"
+      },
+      "tabs": {
+        "name": "Pastiglie 3 in 1"
       }
     },
     "number": {
@@ -1108,6 +1155,9 @@
       },
       "delay_time": {
         "name": "Partenza ritardata"
+      },
+      "main_wash_time": {
+        "name": "Intensità di lavaggio"
       },
       "aroma_time_on": {
         "name": "Durata Aroma Attivo (sperimentale)"
@@ -1225,6 +1275,9 @@
           "synthetic": "Sintetici"
         }
       },
+      "rinse_iterations": {
+        "name": "Numero di risciacqui"
+      },
       "fan_direction_vertical": {
         "name": "Direzione aria verticale",
         "state": {
@@ -1260,6 +1313,15 @@
           "kw_3_0": "3,0 kW",
           "kw_6_8": "6,8 kW",
           "kw_7_2": "7,2 kW"
+        }
+      },
+      "diverter_level": {
+        "name": "Cesto di lavaggio",
+        "state": {
+          "off": "Spento",
+          "upper": "Cesto superiore",
+          "lower": "Cesto inferiore",
+          "both": "Entrambi i cesti"
         }
       }
     },
@@ -1372,6 +1434,21 @@
     "command_rejected": {
       "message": "Il servizio hOn non ha accettato il comando."
     },
+    "hpwh_boost_at_target": {
+      "message": "Il boost non parte: l'acqua è già alla temperatura impostata."
+    },
+    "hpwh_sterilization_running": {
+      "message": "Non disponibile durante la sterilizzazione."
+    },
+    "hpwh_switch_on_first": {
+      "message": "Accendi prima lo scaldacqua."
+    },
+    "hpwh_unavailable": {
+      "message": "Lo scaldacqua ora non accetta comandi: controlla errori e controllo remoto sul pannello."
+    },
+    "hpwh_vacation_active": {
+      "message": "Non disponibile con la modalità vacanza attiva."
+    },
     "invalid_setpoint": {
       "message": "Il valore {value} non è ammesso (ammessi: {allowed})."
     },
@@ -1381,8 +1458,11 @@
     "program_not_supported": {
       "message": "Programma \"{program}\" non supportato da questo apparecchio."
     },
+    "setpoint_cleared_modes": {
+      "message": "La temperatura la stava decidendo l'apparecchio, quindi le modalità attive sono state spente. Imposta di nuovo la temperatura."
+    },
     "setpoint_owned_by_mode": {
-      "message": "{mode} è attiva e la temperatura la decide l'apparecchio. Spegni prima la modalità."
+      "message": "È attiva una modalità e la temperatura la decide l'apparecchio. Questo apparecchio non permette di spegnerla da remoto: usa il pannello sull'apparecchio."
     },
     "purifier_not_running": {
       "message": "Il purificatore deve risultare in funzione per cambiare questa impostazione."

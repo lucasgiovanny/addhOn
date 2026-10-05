@@ -210,14 +210,16 @@
         "state": {
           "ready": "Ready",
           "washing": "Washing",
-          "phase_skip": "Phase skip",
           "rinsing": "Rinsing",
           "drying": "Drying",
           "steam": "Steam",
           "spinning": "Spinning",
           "weighing": "Weighing",
           "rotation_start": "Rotation start",
-          "refresh": "Refresh"
+          "refresh": "Refresh",
+          "scheduled": "Scheduled",
+          "tumbling": "Tumbling",
+          "heating": "Heating"
         }
       },
       "errors": {
@@ -495,6 +497,18 @@
           "holding": "Holding"
         }
       },
+      "heat_pump_state": {
+        "name": "State",
+        "state": {
+          "off": "Off",
+          "working": "Working",
+          "keep_warm": "Keeping warm",
+          "sterilizing": "Sterilizing",
+          "scheduled": "Scheduled",
+          "error": "Error",
+          "remote_control_off": "Remote control disabled"
+        }
+      },
       "filter_life": {
         "name": "Filter life"
       },
@@ -733,6 +747,9 @@
       "child_lock": {
         "name": "Child lock"
       },
+      "sterilization_running": {
+        "name": "Anti-legionella cycle"
+      },
       "drum_clean_needed": {
         "name": "Drum clean needed"
       },
@@ -752,16 +769,19 @@
         "name": "Preheating"
       },
       "extra_dry": {
-        "name": "Extra dry"
+        "name": "Extra dry in use"
       },
       "half_load": {
-        "name": "Half load"
+        "name": "Half load in use"
       },
       "auto_open_door": {
-        "name": "Auto door open"
+        "name": "Auto door open in use"
       },
       "eco_express": {
-        "name": "Eco express"
+        "name": "Eco express in use"
+      },
+      "keep_fresh": {
+        "name": "Keep fresh"
       },
       "night_wash": {
         "name": "Night wash"
@@ -954,12 +974,12 @@
       },
       "vacation_active": {
         "name": "Vacation active"
-      },
-      "sterilization_running": {
-        "name": "Anti-legionella cycle"
       }
     },
     "switch": {
+      "boost": {
+        "name": "Boost"
+      },
       "sleep": {
         "name": "Sleep mode"
       },
@@ -1035,6 +1055,21 @@
       "good_night": {
         "name": "Good night"
       },
+      "night_wash": {
+        "name": "Good night"
+      },
+      "silent_mode": {
+        "name": "Silent mode"
+      },
+      "soak_prewash": {
+        "name": "Pre-wash"
+      },
+      "fast_mode": {
+        "name": "Quick wash"
+      },
+      "intensive_mode": {
+        "name": "Intensive"
+      },
       "sterilization": {
         "name": "Sterilization"
       },
@@ -1074,11 +1109,23 @@
       "holiday_mode": {
         "name": "Holiday mode"
       },
-      "boost": {
-        "name": "Boost"
+      "eco_express": {
+        "name": "Eco express"
       },
-      "silent_mode": {
-        "name": "Silent mode"
+      "half_load": {
+        "name": "Half load"
+      },
+      "extra_dry": {
+        "name": "Extra dry"
+      },
+      "intensive": {
+        "name": "Intensive plus"
+      },
+      "auto_open_door": {
+        "name": "Auto door open"
+      },
+      "tabs": {
+        "name": "3-in-1 tablets"
       }
     },
     "number": {
@@ -1108,6 +1155,9 @@
       },
       "delay_time": {
         "name": "Delayed start"
+      },
+      "main_wash_time": {
+        "name": "Washing intensity"
       },
       "aroma_time_on": {
         "name": "Aroma on time (experimental)"
@@ -1225,6 +1275,9 @@
           "synthetic": "Synthetic"
         }
       },
+      "rinse_iterations": {
+        "name": "Number of rinses"
+      },
       "fan_direction_vertical": {
         "name": "Vertical fan direction",
         "state": {
@@ -1260,6 +1313,15 @@
           "kw_3_0": "3.0 kW",
           "kw_6_8": "6.8 kW",
           "kw_7_2": "7.2 kW"
+        }
+      },
+      "diverter_level": {
+        "name": "Wash basket",
+        "state": {
+          "off": "Off",
+          "upper": "Upper basket",
+          "lower": "Lower basket",
+          "both": "Both baskets"
         }
       }
     },
@@ -1372,6 +1434,21 @@
     "command_rejected": {
       "message": "The hOn service did not accept the command."
     },
+    "hpwh_boost_at_target": {
+      "message": "Boost cannot start: the water is already at the set temperature."
+    },
+    "hpwh_sterilization_running": {
+      "message": "Not available while the anti-legionella cycle is running."
+    },
+    "hpwh_switch_on_first": {
+      "message": "Switch the water heater on first."
+    },
+    "hpwh_unavailable": {
+      "message": "The water heater does not accept commands right now: check errors and remote control on its panel."
+    },
+    "hpwh_vacation_active": {
+      "message": "Not available while holiday mode is on."
+    },
     "invalid_setpoint": {
       "message": "Value {value} is not allowed (allowed: {allowed})."
     },
@@ -1381,8 +1458,11 @@
     "program_not_supported": {
       "message": "Program \"{program}\" is not supported by this device."
     },
+    "setpoint_cleared_modes": {
+      "message": "The appliance was choosing this temperature, so the active modes were switched off. Set the temperature again."
+    },
     "setpoint_owned_by_mode": {
-      "message": "{mode} is running and the appliance is choosing this temperature. Switch the mode off first."
+      "message": "A mode is running and the appliance is choosing this temperature. This appliance offers no way to switch that mode off remotely -- use the panel on the appliance."
     },
     "purifier_not_running": {
       "message": "The purifier must be confirmed running to change this."

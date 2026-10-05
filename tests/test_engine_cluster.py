@@ -65,7 +65,10 @@ class FakeApi:
     async def load_maintenance(self, a):
         return _load("maintenance.json")
 
-    async def send_command(self, appliance, name, params, ancillary, category):
+    async def send_command(
+        self, appliance, name, params, ancillary, category, *, wire_command=None, energy_label=True,
+        program_label=None,
+    ):
         self.sent.append((name, dict(params), dict(ancillary), category))
         return True
 
@@ -286,6 +289,36 @@ _AC_IOT_COOL = {
 }
 
 
+# REAL washer-dryer category (apk/decomp.txt:3496065-3496305,
+# `PROGRAMS.WM_WD.IOT_WASH_RESISTANT_COLORED`, trimmed to the keys under test).
+# `programType` is W+D+S -- a WASH AND DRY program -- and it still ships the
+# `dryLevel <- dryOption==0 -> '0'` rule. In the app bundle ALL 72 categories carrying
+# that rule are W+D or W+D+S; not one plain-W program has it. So the rule is the
+# starting position of the dry switch, NOT a ban on drying: the app decides the
+# zeroing from `programType` (`mapCommandParameters` @decomp.txt:1009466-1009483,
+# W / W+S only) and leaves dryLevel at its defaultValue for everything else. Issue #99.
+_WD_WASH_DRY_REAL = {
+    "parameters": {
+        "dryLevel": {"typology": "enum", "category": "command", "mandatory": 0,
+                     "defaultValue": "1", "enumValues": [0, 1, 3, 4]},
+        "dryTime": {"typology": "range", "category": "command", "mandatory": 0,
+                    "minimumValue": "1", "maximumValue": "4", "incrementValue": "1"},
+        "temp": {"typology": "enum", "category": "command", "mandatory": 1,
+                 "defaultValue": "60", "enumValues": [0, 20, 30, 40, 60, 90]},
+    },
+    "ancillaryParameters": {
+        "dryOption": {"typology": "range", "category": "general", "mandatory": 1,
+                      "defaultValue": "0", "minimumValue": "0", "maximumValue": "1",
+                      "incrementValue": "1"},
+        "dryType": {"typology": "fixed", "category": "general", "mandatory": 1, "fixedValue": "C"},
+        "programType": {"typology": "fixed", "category": "general", "mandatory": 1,
+                        "fixedValue": "W+D+S"},
+        "programRules": {"category": "rule", "mandatory": 0, "typology": "fixed", "fixedValue": {
+            "dryLevel": {"dryOption": {"0": {"typology": "fixed", "fixedValue": "0"}}},
+        }},
+    },
+}
+
 _RULES = {
     # real AC: ecoMode=1 (with machMode fixed at 1) MUST constrain tempSel/windDir/windSpeed
     "ac_eco_nested": (_AC_IOT_COOL, [("ecoMode", "1")]),
@@ -304,6 +337,9 @@ _RULES = {
     "fixed_on_enum": ({"parameters": {"mode": _enum("cold", ["cold", "hot"]), "fan": _enum("low", ["low", "mid", "high"])},
                        "rules": {"r": _rule({"fan": {"mode": {"hot": {"typology": "fixed", "fixedValue": "high"}}}})}},
                       [("mode", "hot")]),
+    # `mode` DEFAULTS to "cold", one of the two trigger values. Step 0 (construction)
+    # therefore leaves temp at 20: rules apply when a value is SET, never on registration
+    # (`HonParameter.add_trigger`; issue #99). Step 1 sets mode and pins temp to 30.
     "pipe_split": ({"parameters": {"mode": _enum("cold", ["cold", "hot"]), "temp": _range()},
                     "rules": {"r": _rule({"temp": {"mode": {"cold|hot": {"typology": "fixed", "fixedValue": "30"}}}})}},
                    [("mode", "hot")]),
@@ -392,6 +428,210 @@ class LastCategoryRecoveryTest(unittest.TestCase):
             default.commands["startProgram"].category,
             self._recovered(history).commands["startProgram"].category,
         )
+
+    def test_a_delayed_start_is_not_inherited(self) -> None:
+        # Issue #112: the app zeroes `delayTime` when it restarts the last programme, so
+        # the recovery must not copy the delay of an app-scheduled start into the next
+        # Start from Home Assistant. The other recovered values still come back.
+        commands = json.loads(json.dumps(_RICH_COMMANDS))
+        commands["startProgram"]["PROGRAMS.REF.SUPER_FREEZE"]["parameters"]["delayTime"] = {
+            "typology": "range", "category": "command", "mandatory": 1,
+            "defaultValue": "0", "minimumValue": "0", "maximumValue": "1410",
+            "incrementValue": "30"}
+        history = [{"command": {"commandName": "startProgram", "parameters": {
+            "program": "PROGRAMS.REF.SUPER_FREEZE", "tempSel": "7", "delayTime": "150"}}}]
+        app = _build(NaAppliance, DictApi(commands, history=history))
+        parameters = app.commands["startProgram"].parameters
+        self.assertEqual("PROGRAMS.REF.SUPER_FREEZE", app.commands["startProgram"].category)
+        self.assertEqual("7", str(parameters["tempSel"].value))
+        self.assertEqual("0", str(parameters["delayTime"].value))
+
+    def test_a_delayed_start_is_recovered_as_start_now(self) -> None:
+        # PR #118 review: the app writes delayTime "0", not the schema default, so a
+        # schema defaulting to a delay must not bring that delay back either.
+        commands = json.loads(json.dumps(_RICH_COMMANDS))
+        commands["startProgram"]["PROGRAMS.REF.SUPER_FREEZE"]["parameters"]["delayTime"] = {
+            "typology": "range", "category": "command", "mandatory": 1,
+            "defaultValue": "150", "minimumValue": "0", "maximumValue": "1410",
+            "incrementValue": "30"}
+        history = [{"command": {"commandName": "startProgram", "parameters": {
+            "program": "PROGRAMS.REF.SUPER_FREEZE", "tempSel": "7", "delayTime": "150"}}}]
+        app = _build(NaAppliance, DictApi(commands, history=history))
+        parameters = app.commands["startProgram"].parameters
+        self.assertEqual("PROGRAMS.REF.SUPER_FREEZE", app.commands["startProgram"].category)
+        self.assertEqual("7", str(parameters["tempSel"].value))
+        self.assertEqual("0", str(parameters["delayTime"].value))
+
+    @staticmethod
+    def _app_start(parameters, program_name=None):
+        # The hOn app's own starts name no `program`/`category` parameter: the programme
+        # travels as the command's top-level `programName` and as its prCode (both issue
+        # #112 dumps, 10 of 10 history entries).
+        command = {"commandName": "startProgram", "parameters": parameters}
+        if program_name is not None:
+            command["programName"] = program_name
+        return [{"command": command}]
+
+    def test_the_programme_name_wins_over_a_shared_prcode(self) -> None:
+        # Issue #112, the Haier washer: prCode 115 belongs to three programmes, so only
+        # `programName` tells which one the app started.
+        commands = json.loads(json.dumps(_RICH_COMMANDS))
+        commands["startProgram"]["PROGRAMS.REF.IOT_FREEZE_A"] = _prog("5")
+        commands["startProgram"]["PROGRAMS.REF.IOT_FREEZE_B"] = _prog("5")
+        history = self._app_start({"prCode": "5", "tempSel": "7"}, "PROGRAMS.REF.IOT_FREEZE_A")
+        command = _build(NaAppliance, DictApi(commands, history=history)).commands["startProgram"]
+        self.assertEqual("PROGRAMS.REF.IOT_FREEZE_A", command.category)
+        self.assertTrue(command.selected_explicitly)
+        self.assertEqual("7", str(command.parameters["tempSel"].value))
+        for other in ("super_freeze", "iot_freeze_b"):
+            self.assertEqual("5", str(command.categories[other].parameters["tempSel"].value))
+
+    def test_the_first_programme_is_found_by_its_name(self) -> None:
+        # PR #118 review: the first category is the parent command object itself, so a
+        # guard on `category is command` turned its name away and a shared prCode then
+        # left nothing to recover.
+        commands = json.loads(json.dumps(_RICH_COMMANDS))
+        commands["startProgram"]["PROGRAMS.REF.IOT_COOL_B"] = _prog("1")
+        history = self._app_start({"prCode": "1", "tempSel": "7"}, "PROGRAMS.REF.SUPER_COOL")
+        command = _build(NaAppliance, DictApi(commands, history=history)).commands["startProgram"]
+        self.assertEqual("PROGRAMS.REF.SUPER_COOL", command.category)
+        self.assertTrue(command.selected_explicitly)
+        self.assertEqual("7", str(command.parameters["tempSel"].value))
+        self.assertEqual("5", str(command.categories["iot_cool_b"].parameters["tempSel"].value))
+
+    def test_an_unknown_programme_name_falls_back_to_the_prcode(self) -> None:
+        # A stale programme name, or one naming a favourite (a copy, not a programme):
+        # the prCode still singles the category out.
+        for program_name in ("PROGRAMS.REF.GONE", "MyFav"):
+            with self.subTest(program_name=program_name):
+                api = DictApi(
+                    _RICH_COMMANDS,
+                    favourites=_RICH_FAVOURITES,
+                    history=self._app_start({"prCode": "5", "tempSel": "7"}, program_name),
+                )
+                command = _build(NaAppliance, api).commands["startProgram"]
+                self.assertEqual("PROGRAMS.REF.SUPER_FREEZE", command.category)
+                self.assertFalse(command.is_favourite)
+                self.assertEqual("7", str(command.parameters["tempSel"].value))
+
+    def test_an_app_start_selects_the_category_of_its_prcode(self) -> None:
+        # Issue #112: recovered onto the default category, an app start left the washer
+        # holding one programme's prCode with another's parameters.
+        for pr_code in ("5", 5, "5.0"):
+            with self.subTest(pr_code=pr_code):
+                app = self._recovered(self._app_start({"prCode": pr_code, "tempSel": "7"}))
+                command = app.commands["startProgram"]
+                self.assertEqual("PROGRAMS.REF.SUPER_FREEZE", command.category)
+                self.assertTrue(command.selected_explicitly)
+                self.assertEqual("7", str(command.parameters["tempSel"].value))
+                default = command.categories["super_cool"]
+                self.assertEqual("1", str(default.parameters["prCode"].value))
+                self.assertEqual("5", str(default.parameters["tempSel"].value))
+
+    def test_an_unknown_prcode_recovers_nothing(self) -> None:
+        # No category owns the code, so there is no programme to put the values on: the
+        # default stays as the schema built it rather than taking a stranger's values.
+        app = self._recovered(self._app_start({"prCode": "77", "tempSel": "7"}))
+        command = app.commands["startProgram"]
+        self.assertEqual("PROGRAMS.REF.SUPER_COOL", command.category)
+        self.assertFalse(command.selected_explicitly)
+        self.assertEqual("1", str(command.parameters["prCode"].value))
+        self.assertEqual("5", str(command.parameters["tempSel"].value))
+
+    def test_a_favourite_does_not_make_the_prcode_ambiguous(self) -> None:
+        # A favourite is a copy of its programme's category, prCode included; the base
+        # category is the one the code names.
+        api = DictApi(
+            _RICH_COMMANDS,
+            favourites=_RICH_FAVOURITES,
+            history=self._app_start({"prCode": "1", "tempSel": "6"}),
+        )
+        command = _build(NaAppliance, api).commands["startProgram"]
+        self.assertEqual("PROGRAMS.REF.SUPER_COOL", command.category)
+        self.assertFalse(command.is_favourite)
+        self.assertTrue(command.selected_explicitly)
+        self.assertEqual("6", str(command.parameters["tempSel"].value))
+
+    def test_a_named_program_still_recovers_its_values(self) -> None:
+        app = self._recovered(_RICH_HISTORY)
+        command = app.commands["startProgram"]
+        self.assertEqual("PROGRAMS.REF.SUPER_FREEZE", command.category)
+        self.assertEqual("7", str(command.parameters["tempSel"].value))
+
+    @staticmethod
+    def _hw_commands(order=("AUTO", "ECO", "ELEC", "VAC")) -> dict:
+        # The heat-pump water heater's startProgram (issues #113 and #115): one
+        # programme per mode, told apart only by the machMode each fixes. No prCode,
+        # and the app's mode change names no programme.
+        codes = {"AUTO": "1", "ECO": "2", "ELEC": "3", "VAC": "4"}
+
+        def fixed(value):
+            return {"typology": "fixed", "category": "command", "mandatory": 1, "fixedValue": value}
+
+        return {
+            "applianceModel": {"options": {}},
+            "startProgram": {
+                f"PROGRAMS.HW.{mode}": {"description": "d", "protocolType": "MQTT", "parameters": {
+                    "machMode": fixed(codes[mode]), "onOffStatus": fixed("1")}}
+                for mode in order
+            },
+            "dictionaryId": 1,
+        }
+
+    def test_a_mode_start_selects_the_category_of_its_machmode(self) -> None:
+        # Issue #115: recovered onto the first category, the app's startProgram
+        # {machMode: "2"} overwrote that programme's own machMode. With AUTO first (the
+        # M7 catalogues) the water heater then sent ECO for heat_pump.
+        for order in (("AUTO", "ECO", "ELEC", "VAC"), ("VAC", "AUTO", "ECO", "ELEC")):
+            with self.subTest(first=order[0]):
+                api = DictApi(self._hw_commands(order), history=self._app_start({"machMode": "2"}))
+                command = _build(NaAppliance, api).commands["startProgram"]
+                self.assertEqual("PROGRAMS.HW.ECO", command.category)
+                self.assertTrue(command.selected_explicitly)
+                self.assertEqual(
+                    {"auto": "1", "eco": "2", "elec": "3", "vac": "4"},
+                    {key: str(category.parameters["machMode"].value)
+                     for key, category in command.categories.items()},
+                )
+
+    def test_a_start_no_programme_owns_recovers_nothing(self) -> None:
+        # Nothing names a programme and no machMode singles one out: there is no
+        # programme to put the values on, so the default stays as the schema built it.
+        commands = self._hw_commands()
+        commands["startProgram"]["PROGRAMS.HW.ELEC"]["parameters"]["machMode"]["fixedValue"] = "2"
+        for parameters in ({"machMode": "9"}, {"machMode": "2"}, {"onOffStatus": "1"}):
+            with self.subTest(parameters=parameters):
+                api = DictApi(commands, history=self._app_start(parameters))
+                command = _build(NaAppliance, api).commands["startProgram"]
+                self.assertEqual("PROGRAMS.HW.AUTO", command.category)
+                self.assertFalse(command.selected_explicitly)
+                self.assertEqual("1", str(command.parameters["machMode"].value))
+
+    def test_a_single_programme_still_recovers_without_a_name(self) -> None:
+        # One programme leaves nothing to choose (the hood's startProgram).
+        commands = self._hw_commands(("AUTO",))
+        commands["startProgram"]["PROGRAMS.HW.AUTO"]["parameters"]["tempSel"] = {
+            "typology": "range", "category": "command", "mandatory": 0,
+            "defaultValue": "65", "minimumValue": "35", "maximumValue": "75", "incrementValue": "1"}
+        api = DictApi(commands, history=self._app_start({"tempSel": "50"}))
+        command = _build(NaAppliance, api).commands["startProgram"]
+        self.assertEqual("50", str(command.parameters["tempSel"].value))
+
+    def test_the_recovery_says_how_it_chose(self) -> None:
+        # Issue #115: the dump showed vac active with ECO's machMode and nothing said why.
+        cases = (
+            (self._hw_commands(), self._app_start({"machMode": "2"}), "machMode"),
+            (self._hw_commands(), self._app_start({"machMode": "9"}), "none"),
+            (_RICH_COMMANDS, self._app_start({"prCode": "5"}), "prCode"),
+            (_RICH_COMMANDS, self._app_start({"prCode": "5"}, "PROGRAMS.REF.SUPER_FREEZE"),
+             "programName"),
+            (_RICH_COMMANDS, _RICH_HISTORY, "program"),
+        )
+        for commands, history, how in cases:
+            with self.subTest(how=how):
+                app = _build(NaAppliance, DictApi(commands, history=history))
+                self.assertEqual(how, app.history_recovery["startProgram"])
+        self.assertEqual({}, _build(NaAppliance, DictApi(self._hw_commands())).history_recovery)
 
 
 class ProgramNameRecoveryTest(unittest.TestCase):
@@ -565,7 +805,7 @@ class ClusterBehaviorTest(unittest.TestCase):
                 self.wire_payload = None
 
             async def send_command(
-                self, appliance, name, params, ancillary, category
+                self, appliance, name, params, ancillary, category, *, wire_command=None, energy_label=True
             ):
                 self.wire_payload = params
                 return await super().send_command(
@@ -675,7 +915,9 @@ class ClusterBehaviorTest(unittest.TestCase):
         release = asyncio.Event()
 
         class BlockingFailApi(FakeApi):
-            async def send_command(self, appliance, name, params, ancillary, category):
+            async def send_command(
+        self, appliance, name, params, ancillary, category, *, wire_command=None, energy_label=True
+    ):
                 started.set()
                 await release.wait()
                 raise RuntimeError("cloud send failed")
@@ -788,6 +1030,17 @@ class ClusterBehaviorTest(unittest.TestCase):
     def test_favourite_added(self) -> None:
         self.assertIn("MyFav", _native_snapshot()["rich_favourites_categories"])
 
+    def test_favourite_names_finds_what_the_loader_filed(self) -> None:
+        # End to end through the real `_add_favourites`: the diagnostics dump masks
+        # exactly these names, so the marker it rests on must be the one the loader
+        # actually injects -- and a catalogue program must never be reported.
+        from custom_components.addhon.ref_programs import favourite_names
+
+        app = _build(NaAppliance, DictApi(_RICH_COMMANDS, favourites=_RICH_FAVOURITES))
+        self.assertEqual(frozenset({"MyFav"}), favourite_names(app))
+        plain = _build(NaAppliance, DictApi(_RICH_COMMANDS))
+        self.assertEqual(frozenset(), favourite_names(plain))
+
     def test_favourite_does_not_corrupt_base_program(self) -> None:
         # Regression: `_add_favourites` shallow-copied the base command, sharing its
         # `_parameters` dict AND parameter objects. Applying MyFav (tempSel=7 on
@@ -807,6 +1060,15 @@ class ClusterBehaviorTest(unittest.TestCase):
         fav = start.categories["MyFav"]
         self.assertEqual(float(fav.parameters["tempSel"].value), 7.0)
         self.assertEqual(str(fav.parameters["favourite"].value), "1")
+
+    def test_a_favourite_knows_its_own_name(self) -> None:
+        # Issue #112: a washer start sends a favourite's name as `prStr`, and the copy
+        # still carries its base's category key, so the loader has to hand it over.
+        app = _build(NaAppliance, DictApi(_RICH_COMMANDS, favourites=_RICH_FAVOURITES))
+        start = app.commands["startProgram"]
+        self.assertEqual("MyFav", start.categories["MyFav"].favourite_name)
+        self.assertEqual("PROGRAMS.REF.SUPER_COOL", start.categories["MyFav"].category)
+        self.assertEqual("", start.categories["super_cool"].favourite_name)
 
     def test_favourite_copy_rules_do_not_corrupt_base(self) -> None:
         # Regression: isolating `_parameters` in __copy__ was not enough. A shallow-copied
@@ -850,19 +1112,23 @@ class ClusterBehaviorTest(unittest.TestCase):
         cmd.parameters["mode"].value = "hot"  # fires the bad rule -> must be swallowed
         self.assertEqual(cmd.parameters["temp"].value, 20)  # unchanged
 
-    def test_malformed_fixed_value_rule_skipped_at_construction(self) -> None:
-        # Same malformed rule, but the trigger value equals the param DEFAULT, so the
-        # immediate-fire runs during construction (patch()). Building the command must
-        # not raise -- the ValueError from _apply_fixed used to abort the whole load.
+    def test_a_trigger_value_equal_to_the_default_is_not_applied_at_construction(self) -> None:
+        # The trigger value equals the parameter's DEFAULT. pyhOn applied the rule right
+        # there, while building the command; the app has no build-time programRules pass
+        # at all (its one generic pass reads the trigger off the appliance record,
+        # `updateProgramRulesParameters` @decomp.txt:1028648). Constructing must leave
+        # the target alone -- and an explicit write must still pin it. Issue #99.
         attrs = {
             "parameters": {
                 "mode": _enum("hot", ["cold", "hot"]),  # default already == trigger
                 "temp": _range(default="20", lo="16", hi="30", inc="1"),
             },
-            "rules": {"r": _rule({"temp": {"mode": {"hot": {"typology": "fixed", "fixedValue": "not-a-number"}}}})},
+            "rules": {"r": _rule({"temp": {"mode": {"hot": {"typology": "fixed", "fixedValue": "26"}}}})},
         }
-        cmd = NaCommand("c", json.loads(json.dumps(attrs)), FakeAppliance())  # must not raise
-        self.assertEqual(cmd.parameters["temp"].value, 20)  # unchanged
+        cmd = NaCommand("c", json.loads(json.dumps(attrs)), FakeAppliance())
+        self.assertEqual(cmd.parameters["temp"].value, 20)  # untouched at build
+        cmd.parameters["mode"].value = "hot"
+        self.assertEqual(cmd.parameters["temp"].value, 26)  # still pinned on a real write
 
     def test_copy_rebinds_program_param_backrefs(self) -> None:
         # A HonParameterProgram carries `_command` (the base command); its value-setter
@@ -1020,6 +1286,22 @@ class ClusterBehaviorTest(unittest.TestCase):
         self.assertEqual(c.parameters["windDirectionHorizontal"].value, "4")
         self.assertEqual(c.parameters["windDirectionVertical"].value, "3")
 
+    def test_a_wash_and_dry_program_keeps_its_dry_levels(self) -> None:
+        # REAL washer-dryer W+D+S category (apk/decomp.txt:3496065-3496305). The app
+        # keeps dryLevel at its defaultValue here: it zeroes the dry parameters from
+        # `programType` (W / W+S only) and never runs the `dryOption` rule on its send
+        # path. We flatten ancillaryParameters into the one `parameters` dict, so
+        # `dryOption` becomes a trigger-carrying parameter and the rule fires at
+        # CONSTRUCTION (`add_trigger` fires immediately when the current value already
+        # equals the trigger value, and dryOption defaults to "0"). The enum collapses
+        # to ['0'] and a wash-and-dry program starts as wash-only. Issue #99.
+        c = NaCommand("startProgram", json.loads(json.dumps(_WD_WASH_DRY_REAL)),
+                      FakeAppliance(),
+                      category_name="PROGRAMS.WM_WD.IOT_WASH_RESISTANT_COLORED")
+        self.assertEqual(c.parameters["dryLevel"].values, ["0", "1", "3", "4"])
+        self.assertEqual(c.parameters["dryLevel"].value, "1")
+
+
 
 # REAL AC IOT_COOL ancillary block (apk/dump/ac_live), minus programRules which has its
 # own coverage. Four of the five keys carry a value the schema itself states; the fifth,
@@ -1099,6 +1381,173 @@ class AncillaryPayloadTest(unittest.TestCase):
         ancillary = self._send(schema)
         self.assertEqual(["ecoMode"], list(ancillary))
         self.assertEqual(0.0, float(ancillary["ecoMode"]))
+
+
+class DryTimePayloadTest(unittest.TestCase):
+    """What leaves as `dryTime` on a washer or washer-dryer start. Issue #99.
+
+    The REAL W+D+S category declares `dryTime` 1..4 with no defaultValue, and 1..4 is
+    30/60/90/120 minutes of TIMED drying (decomp.txt:1757888). Sending the range's own
+    min, 1, turned an Eco 40-60 wash-and-dry into wash + 30 minutes by the clock; sending
+    null (5.26.0-beta4) got an HTTP 500 from the cloud, and no path of the app ever sends
+    null. We port the rule of the app's classic program screen (ProgramCycleDetailsView,
+    decomp.txt:4491800-4491856), the one whose payload the reporter's own app history
+    shows: with a dry level set, `dryTime` is "0" -- level and time are two modes of the
+    same drawer, and the level wins -- otherwise it is the value the program carries, or
+    "0" when it carries none. Only on `startProgram`, only for WM and WD.
+    """
+
+    def _command(
+        self,
+        schema: dict = _WD_WASH_DRY_REAL,
+        *,
+        appliance_type: str = "WD",
+        name: str = "startProgram",
+    ) -> tuple[NaCommand, _SendingAppliance]:
+        appliance = _SendingAppliance()
+        appliance.appliance_type = appliance_type
+        command = NaCommand(
+            name,
+            json.loads(json.dumps(schema)),
+            appliance,
+            category_name="PROGRAMS.WM_WD.IOT_WASH_RESISTANT_COLORED",
+        )
+        return command, appliance
+
+    @staticmethod
+    def _sent(command: NaCommand, appliance: _SendingAppliance) -> dict:
+        asyncio.run(command.send())
+        _, params, _, _ = appliance.api.sent[-1]
+        return params
+
+    @staticmethod
+    def _schema(**changes: dict) -> dict:
+        schema = json.loads(json.dumps(_WD_WASH_DRY_REAL))
+        for group, nodes in changes.items():
+            schema[group].update(nodes)
+        return schema
+
+    def test_an_unset_dry_time_with_a_dry_level_goes_as_zero(self) -> None:
+        # The #99 case: Eco W+D, dryLevel at its default "1", dryTime without a default.
+        command, appliance = self._command()
+        self.assertEqual(1, command.parameters["dryTime"].value)  # reads still see the min
+        self.assertEqual("0", self._sent(command, appliance)["dryTime"])
+
+    def test_a_written_dry_time_with_a_dry_level_goes_as_zero(self) -> None:
+        # Level and time together: the level wins, as on every app screen.
+        command, appliance = self._command()
+        command.parameters["dryTime"].value = "2"
+        self.assertEqual("0", self._sent(command, appliance)["dryTime"])
+
+    def test_a_written_dry_time_without_a_dry_level_goes_verbatim(self) -> None:
+        # Timed drying proper: dryLevel "0", dryTime 2 = 60 minutes by the clock.
+        command, appliance = self._command()
+        command.parameters["dryLevel"].value = "0"
+        command.parameters["dryTime"].value = "2"
+        self.assertEqual("2", self._sent(command, appliance)["dryTime"])
+
+    def test_an_unset_dry_time_without_a_dry_level_goes_as_zero(self) -> None:
+        command, appliance = self._command()
+        command.parameters["dryLevel"].value = "0"
+        self.assertEqual("0", self._sent(command, appliance)["dryTime"])
+
+    def test_a_dry_time_the_schema_valued_yields_to_a_dry_level(self) -> None:
+        schema = self._schema(parameters={"dryTime": dict(
+            _WD_WASH_DRY_REAL["parameters"]["dryTime"], defaultValue="3")})
+        command, appliance = self._command(schema)
+        self.assertEqual("0", self._sent(command, appliance)["dryTime"])
+        command, appliance = self._command(schema)
+        command.parameters["dryLevel"].value = "0"
+        self.assertEqual("3", self._sent(command, appliance)["dryTime"])
+
+    def test_a_drying_only_program_keeps_its_dry_time(self) -> None:
+        # programType "D": the app leaves dryTime to the program even with a level set.
+        schema = self._schema(ancillaryParameters={"programType": dict(
+            _WD_WASH_DRY_REAL["ancillaryParameters"]["programType"], fixedValue="D")})
+        command, appliance = self._command(schema)
+        command.parameters["dryTime"].value = "2"
+        self.assertEqual("2", self._sent(command, appliance)["dryTime"])
+        command, appliance = self._command(schema)
+        self.assertEqual("0", self._sent(command, appliance)["dryTime"])
+
+    def test_a_drying_only_program_is_recognised_when_program_type_is_an_enum(self) -> None:
+        # Every programType seen so far is `fixed`, but an enum reads back lower-cased
+        # (`clean_value`), so "D" must be matched on the raw value, as the app does.
+        schema = self._schema(ancillaryParameters={"programType": {
+            "typology": "enum", "category": "general", "mandatory": 1,
+            "defaultValue": "D", "enumValues": ["D"]}})
+        command, appliance = self._command(schema)
+        command.parameters["dryTime"].value = "2"
+        self.assertEqual("2", self._sent(command, appliance)["dryTime"])
+
+    def test_a_program_without_dry_level_counts_as_no_level(self) -> None:
+        schema = json.loads(json.dumps(_WD_WASH_DRY_REAL))
+        del schema["parameters"]["dryLevel"]
+        del schema["ancillaryParameters"]["programRules"]
+        command, appliance = self._command(schema)
+        command.parameters["dryTime"].value = "2"
+        self.assertEqual("2", self._sent(command, appliance)["dryTime"])
+
+    def test_a_rebuild_from_schema_makes_it_unset_again(self) -> None:
+        command, appliance = self._command()
+        command.parameters["dryLevel"].value = "0"
+        command.parameters["dryTime"].value = "2"
+        self.assertTrue(command.rebuild_from_schema())
+        command.parameters["dryLevel"].value = "0"
+        self.assertEqual("0", self._sent(command, appliance)["dryTime"])
+
+    def test_no_payload_carries_a_null_dry_time(self) -> None:
+        # The beta4 regression, pinned: whatever the drawer holds, never JSON null.
+        for level in ("0", "1"):
+            command, appliance = self._command()
+            command.parameters["dryLevel"].value = level
+            self.assertIsNotNone(self._sent(command, appliance)["dryTime"])
+
+    def test_a_payload_without_dry_time_does_not_gain_one(self) -> None:
+        # dryTime is mandatory 0, so a mandatory-only send leaves it out; the rule
+        # replaces a value that is going out, never adds a key that is not.
+        command, appliance = self._command()
+        asyncio.run(command.send(only_mandatory=True))
+        _, params, _, _ = appliance.api.sent[-1]
+        self.assertNotIn("dryTime", params)
+
+    def test_the_rule_is_for_washers_and_washer_dryers_only(self) -> None:
+        # Scope pin: a tumble dryer or a dishwasher keeps what it sent before #99's fix.
+        for appliance_type in ("TD", "DW", ""):
+            command, appliance = self._command(appliance_type=appliance_type)
+            self.assertEqual("1", self._sent(command, appliance)["dryTime"])
+        command, appliance = self._command(appliance_type="WM")
+        self.assertEqual("0", self._sent(command, appliance)["dryTime"])
+
+    def test_the_rule_is_for_start_program_only(self) -> None:
+        command, appliance = self._command(name="settings")
+        self.assertEqual("1", self._sent(command, appliance)["dryTime"])
+
+    def test_a_dry_time_that_is_not_a_range_still_yields_to_a_dry_level(self) -> None:
+        enum_dry_time = {"typology": "enum", "category": "command", "mandatory": 0,
+                         "defaultValue": "2", "enumValues": [0, 1, 2]}
+        schema = self._schema(parameters={"dryTime": enum_dry_time})
+        command, appliance = self._command(schema)
+        self.assertEqual("0", self._sent(command, appliance)["dryTime"])
+        command, appliance = self._command(schema)
+        command.parameters["dryLevel"].value = "0"
+        self.assertEqual("2", self._sent(command, appliance)["dryTime"])
+
+    def test_off_reads_like_the_apps_or_zero(self) -> None:
+        # `(dryLevel || '0') !== '0'` in the app: absent, empty and "0" are all off.
+        from custom_components.addhon.client.engine.commands import _is_zero
+        for off in (None, "", "0", 0):
+            self.assertTrue(_is_zero(off), off)
+        for on in ("1", 1, "11", "H1"):
+            self.assertFalse(_is_zero(on), on)
+
+    def test_other_ranges_without_a_default_keep_their_min(self) -> None:
+        # Scope pin: the rule is for `dryTime` alone.
+        schema = json.loads(json.dumps(_WD_WASH_DRY_REAL))
+        schema["parameters"]["steamTime"] = dict(schema["parameters"]["dryTime"])
+        command, appliance = self._command(schema)
+        self.assertEqual("1", self._sent(command, appliance)["steamTime"])
+
 
 
 class NativeEnumEdgeBehaviorTest(unittest.TestCase):
@@ -1207,6 +1656,93 @@ class ConfigRuleTest(unittest.TestCase):
         self.assertEqual(ra.max, 1)
         self.assertEqual(ra.value, 1)
         self.assertEqual(c.parameters["remoteVisible"].value, 0)
+
+
+class RebuildFromSchemaTest(unittest.TestCase):
+    """`HonCommand.rebuild_from_schema()`: put a program category back to the state it was
+    built in, which is what the hOn app gets for free.
+
+    The app rebuilds its whole parameter map from `dictionaryParameters` every time a
+    program is opened (`openProgramEpic` @3618118-3618266) and throws it away on unmount,
+    so what it displays and what it sends can never drift apart. Our categories instead
+    live for the whole config entry and are written by the Start path, by the command
+    history recovery and by the favourites, with nothing ever resetting one.
+
+    Full analysis: apk/analysis/issue98-99-program-options-and-wd-dry.md section 9.
+    """
+
+    _ATTRS = {
+        "parameters": {
+            "spinSpeed": {"typology": "enum", "category": "command", "mandatory": 0,
+                          "defaultValue": "400", "enumValues": ["0", "400", "1400"]},
+            "temp": _range(default="20", lo="16", hi="30", inc="1"),
+        },
+    }
+
+    def _command(self) -> NaCommand:
+        return NaCommand("startProgram", json.loads(json.dumps(self._ATTRS)),
+                         FakeAppliance(), category_name="PROGRAMS.WM.DELICATE")
+
+    def test_a_value_a_previous_start_left_behind_is_put_back(self) -> None:
+        # The section 8.5.3 repro: the user ran this program at 1400 once, and every later
+        # Start carried 1400 because nothing resets the category.
+        command = self._command()
+        command.parameters["spinSpeed"].value = "1400"
+        self.assertTrue(command.rebuild_from_schema())
+        self.assertEqual("400", command.parameters["spinSpeed"].intern_value)
+
+    def test_the_rebuild_keeps_the_category_identity(self) -> None:
+        command = self._command()
+        command.mark_selected_explicitly()
+        command.rebuild_from_schema()
+        self.assertEqual("PROGRAMS.WM.DELICATE", command.category)
+        self.assertTrue(command.selected_explicitly)
+
+    def test_the_program_parameter_survives_the_rebuild(self) -> None:
+        # `HonParameterProgram` is a VIEW over the command's categories, built on an empty
+        # attributes dict: resetting it from its schema would blank the selected program
+        # and its typology, and `name_for_code` trusts both.
+        app = _build(NaAppliance, DictApi(_RICH_COMMANDS))
+        start = app.commands["startProgram"]
+        program = start.parameters["program"]
+        selected = program.value
+        start.rebuild_from_schema()
+        self.assertEqual(selected, program.value)
+        self.assertEqual("enum", program.typology)
+
+    def test_a_favourite_category_is_refused(self) -> None:
+        # A favourite IS the user's saved choice, so rebuilding it would erase the thing
+        # the user asked for. The app agrees: opening a favourite feeds the saved values
+        # into `setValue`'s highest-precedence slot instead of reading the schema.
+        app = _build(NaAppliance, DictApi(_RICH_COMMANDS, favourites=_RICH_FAVOURITES))
+        fav = app.commands["startProgram"].categories["MyFav"]
+        self.assertFalse(fav.rebuild_from_schema())
+        self.assertEqual(7.0, float(fav.parameters["tempSel"].value))
+
+    def test_the_static_config_pin_is_reapplied(self) -> None:
+        # `$installationType` is a persistent device property, not a user choice: a plain
+        # reset would hand back the schema default and undo the pin.
+        command = NaCommand("c", json.loads(json.dumps(_AC_SELF_CLEAN)), _ConfigApp("1toN"),
+                            category_name="PROGRAMS.AC.IOT_SELF_CLEAN")
+        self.assertEqual(0, command.parameters["remoteVisible"].value)
+        command.rebuild_from_schema()
+        self.assertEqual(0, command.parameters["remoteVisible"].value)
+
+    def test_the_rebuild_does_not_duplicate_the_triggers(self) -> None:
+        # Re-running the whole `patch()` would re-register every rule on top of the ones
+        # `__init__` already attached, so one write would fire its cascade twice.
+        attrs = {
+            "parameters": {
+                "mode": _enum("cold", ["cold", "hot"]),
+                "temp": _range(default="20", lo="16", hi="30", inc="1"),
+            },
+            "rules": {"r": _rule({"temp": {"mode": {"hot": {"typology": "fixed", "fixedValue": "28"}}}})},
+        }
+        command = NaCommand("c", json.loads(json.dumps(attrs)), FakeAppliance())
+        before = len(command.parameters["mode"]._triggers.get("hot", []))
+        self.assertEqual(1, before)
+        command.rebuild_from_schema()
+        self.assertEqual(before, len(command.parameters["mode"]._triggers.get("hot", [])))
 
 
 class _HassStub:

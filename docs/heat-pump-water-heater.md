@@ -67,6 +67,20 @@ That is why:
   anti-legionella enable/temperature, the PV/SG/HC setpoints) are all mandatory 0: they
   **read** correctly but refuse to write, with a clear error. Change those in the hOn app.
 
+Upstream (issue #113, v5.26.0 betas) rebuilt how the official app itself sends these: a
+SPARSE body named `setParameters`, carrying only the changed key, with no backfilled
+mandatory group and no `operationName`. That shape has not been tried on this appliance
+yet, so it ships behind the **experimental** option: with it on, an HW whose settings
+boost is gated out gets upstream's app-shaped **Boost** switch (refused, like the app,
+when the heater is off, on holiday, or already at the target), and boost is switched
+off automatically once the water reaches the target, as the app's dashboard does. If the
+appliance ignores the write, the debug log records the undelivered command.
+
+The **State** sensor (`heat_pump_state`, also from upstream) is the app's own status line
+— off / working / keeping warm / sterilizing / scheduled / error / remote control off —
+derived from power, mode, the two temperatures, the anti-legionella cycle, errors and the
+eco windows.
+
 One more consequence, fixed in v5.26.0: because a command sends its whole parameter
 group, a write also re-sends the fields it is not changing. The cloud mistypes three of
 them — `timingPowerOn` / `timingPowerOff` as `range[0,1]` and `opp1EcoDays` as

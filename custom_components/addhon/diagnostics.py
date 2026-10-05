@@ -18,6 +18,23 @@ Per appliance the dump carries, beyond the bare key list it used to emit:
                     zone-indexing report (issue #75) needs a round trip to the
                     reporter before it can even be diagnosed.
   * `attributes`  - the attribute VALUES (telemetry/state), recursively redacted;
+  * `statistics` / `attributes_overridden` - where those values came from.
+                    `attributes` is the flat result of merging the statistics
+                    endpoint, the context payload, the device shadow and the
+                    settings, last one wins, and the merge keeps no record: the
+                    first is the statistics payload verbatim, the second names every
+                    key two layers carried and which of them won (issue #73);
+  * `appliance_options` / `opt_compatibility` / `option_slots` - the option
+                    VOCABULARY. The cloud names a programme option twice, by a long
+                    name in the command schema and by a legacy `opt1..opt11` slot on
+                    the wire, and the map between them is per-APPLIANCE cloud data
+                    that exists nowhere in the app binary and collides across families
+                    (`opt1` is `prewash` on a washer and `threeInOne` on a
+                    dishwasher). The first reports that map, the second decodes the
+                    base64 compatibility matrix that says which options may be
+                    combined, and the third joins both against the command schema.
+                    Without them no option name in `commands` or `program_options`
+                    could be matched to what the cloud accepts (issue #106).
   * `commands`    - the writable schema per command param: value + enum + min/max/
                     step + typology, so a maintainer sees the real ranges/options;
   * `coverage`    - the signal: which bare attribute keys and which writable command
@@ -35,6 +52,9 @@ Per appliance the dump carries, beyond the bare key list it used to emit:
                     whether an entity was created or the whole platform crashed.
                     That gap is why "the control is missing from Home Assistant"
                     used to be unanswerable from a dump and needed the log as well.
+                    Its `states` map adds what each live entity is PUBLISHING --
+                    state, unit, device and state class -- beside the raw value
+                    it was computed from.
 
 The entry-level `platforms` block is the same reading one level up, and it exists
 for the case the per-appliance one cannot cover: when setup fails there are no
@@ -51,6 +71,10 @@ appliance id): only the entity domain and the code-authored unique_id suffix.
 """
 from __future__ import annotations
 
+import base64
+import binascii
+import importlib
+import json
 import logging
 import re
 from collections.abc import Callable, Mapping
@@ -69,8 +93,8 @@ from .const import (
     APPLIANCE_HOB,
     APPLIANCE_HW,
     APPLIANCE_IH,
+    APPLIANCE_PROGRAM_GROUP,
     APPLIANCE_REF,
-    APPLIANCE_WASH_GROUP,
     APPLIANCE_WD,
     APPLIANCE_WH,
     APPLIANCE_WM,
@@ -85,6 +109,8 @@ from .const import (
 )
 from .debug_utils import _MAC_RE, redact_id
 from .hon_commands import SETTINGS_COMMANDS, param_range, param_values
+from .hpwh import HPWH_STATE_ATTRS
+from .ref_programs import favourite_names, program_categories
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -121,6 +147,13 @@ _TO_REDACT = frozenset(
         "transaction_id",
         "mobileid",
         "mobile_id",
+        # The `/history` entries (the `command_history` section) are cloud table rows.
+        # `PK` joins an account identity id and the MAC; `SK`/`SK_Secondary` are the
+        # row's sort keys (a name and a timestamp in the anonymised capture), redacted
+        # with it so no row key of that table ever reaches a dump.
+        "pk",
+        "sk",
+        "sk_secondary",
     }
 )
 
@@ -198,17 +231,37 @@ _CUSTOM_ENTITY_SOURCES: tuple[dict, ...] = (
         "types": (APPLIANCE_WM, APPLIANCE_WD),
         "read": ("totalWaterUsed", "totalWashCycle"),
     },
+    # The heat-pump water heater's state, derived like the app's `getActiveStatus`
+    # from every attribute `hpwh.HPWH_STATE_ATTRS` lists (#113).
+    {
+        "tag": "sensor.heat_pump_state",
+        "types": (APPLIANCE_HW,),
+        "read": HPWH_STATE_ATTRS,
+    },
+    {
+        "tag": "water_heater.water_heater",
+        "types": (APPLIANCE_HW,),
+        # boostStatus: the experimental boost auto-off the platform registers.
+        "read": ("temp", "tempSel", "onOffStatus", "machMode", "boostStatus"),
+        "write": ("onOffStatus", "tempSel", "boostStatus", "machMode"),
+    },
+    {
+        "tag": "switch.boost_switch",
+        "types": (APPLIANCE_HW,),
+        "read": ("boostStatus",),
+        "write": ("boostStatus",),
+    },
     # Reads machMode (3 = paused) but writes the `pause` parameter of the
     # pauseProgram/resumeProgram commands -- the one row in this table whose two
     # halves name different parameters, and a reader who assumed they matched
     # would go looking for a writable machMode that does not exist.
     {
         "tag": "switch.pause",
-        "types": APPLIANCE_WASH_GROUP,
+        "types": APPLIANCE_PROGRAM_GROUP,
         "read": ("machMode",),
         "write": ("pause",),
     },
-    {"tag": "button.start_program", "types": APPLIANCE_WASH_GROUP},
+    {"tag": "button.start_program", "types": APPLIANCE_PROGRAM_GROUP},
     # The fridge's preset buttons (`button.ref_preset_iot_*`, #93) have NO row here, and
     # the absence is the statement. Each sends a whole `startProgram` category and fixes
     # no parameter of its own: the `tempSel` triple that travels is declared per program
@@ -223,17 +276,20 @@ _CUSTOM_ENTITY_SOURCES: tuple[dict, ...] = (
     # only `if name in params`, so on a device whose `stopProgram` does not carry
     # the name the button fixes nothing. The live washer's stopProgram carries
     # `onOffStatus`; the live dryer's carries `returnStandby` and nothing else,
-    # so shipping this row for the whole wash group states a write that cannot
-    # happen on a real TD. `write_command` names the command the fixed parameters
+    # so shipping this row for the whole programme group states a write that
+    # cannot happen on a real TD. The dishwasher of issue #106 sides with the
+    # washer -- its stopProgram is `onOffStatus` fixed at "0" and nothing else --
+    # which is one more reason the per-appliance drop below, and not the type
+    # list, is what keeps this row honest. `write_command` names the command the fixed parameters
     # have to be declared under, and `_entity_section` drops the ones the device
     # does not declare.
     {
         "tag": "button.stop_program",
-        "types": APPLIANCE_WASH_GROUP,
+        "types": APPLIANCE_PROGRAM_GROUP,
         "write": ("onOffStatus",),
         "write_command": "stopProgram",
     },
-    {"tag": "select.program", "types": APPLIANCE_WASH_GROUP},
+    {"tag": "select.program", "types": APPLIANCE_PROGRAM_GROUP},
     # The fridge program select. It reads seven attributes and its row said nothing at
     # all until issue #93, whose dump therefore printed `"select.ref_program": null`
     # beside a coverage block accusing `programName` of being unmapped -- two sections
@@ -483,6 +539,24 @@ _COVERAGE_META_PARAMS = frozenset(
 # future-capability bounds it announces itself rather than truncating silently.
 _ENTITY_MAX_PER_DOMAIN = 80
 
+# Character bound on a published entity state (`entities.states`). Home Assistant
+# itself refuses a state longer than 255 characters, so this is the platform's own
+# ceiling restated: it cuts nothing a real state can hold, and exists so that the
+# bound is written here rather than assumed from a system this file does not own.
+_ENTITY_STATE_MAX_CHARS = 255
+
+# The state attributes `entities.states` copies, and the ONLY ones. A whitelist, not
+# a filter: `friendly_name` is derived from the device nickname and every other
+# attribute is platform-specific, so anything not named here stays out by default.
+_ENTITY_STATE_ATTRS = ("unit_of_measurement", "device_class", "state_class")
+
+# Domains whose state is NOT a reading of the appliance. A button's state is the
+# instant somebody last pressed it: behaviour of the person, not telemetry, and a
+# class of value no other section of the dump carries. The row is still emitted, with
+# a null state, so that every live entity keeps exactly one row -- an absent button
+# would read as an entity that is not live.
+_ENTITY_STATE_WITHHELD_DOMAINS = frozenset({"button"})
+
 # Bound on materialising a RANGE's grid into the dump (see `_param_schema`). Only a
 # grid this small is enumerated, so the never-enumerate-a-setpoint rule stands. 8
 # covers every few-position control observed so far -- a 0/1 lock or tone, a 0..2
@@ -566,6 +640,93 @@ def _redact(value):
     return _jsonable(value)
 
 
+def _favourite_placeholders(appliance) -> dict[str, str]:
+    """Each favourite name of this appliance -> the stable token that replaces it.
+
+    Numbered in name order, so one favourite gets the same token in every section of
+    the block -- the active program, the enum member it is, the entity state showing it
+    -- and a reader can still follow it across them. The token says how many favourites
+    there are and nothing about what the user called them.
+
+    A blank name is dropped: it carries nothing the user wrote, and mapping "" would
+    replace every empty string in the dump.
+
+    Each name also brings the one other string the program select can publish for
+    it. A favourite is never translated, so its label IS its name, and when that
+    label collides with another program's -- a favourite called like a catalogue
+    program's translated label -- `select.disambiguate_labels` suffixes it with its
+    code, which is the name again: `"<name> (<name>)"`. That string is built by the
+    select's own function rather than restated here, so the two cannot drift; if
+    the select module cannot be imported the plain names are still masked.
+    """
+    try:
+        names = favourite_names(appliance)
+    except Exception:  # noqa: BLE001 - a dump must degrade, never raise
+        _LOGGER.debug("Diagnostics debug: favourite names unreadable", exc_info=True)
+        return {}
+    placeholders = {
+        name: f"<favourite {number}>"
+        for number, name in enumerate(
+            sorted(name for name in names if name.strip()), start=1
+        )
+    }
+    try:
+        # Function-local and guarded, like every platform import in this module:
+        # `select` pulls in the Home Assistant entity stack.
+        from .select import disambiguate_labels
+
+        for name, token in list(placeholders.items()):
+            # Two codes sharing one label is exactly the collision; the second
+            # code is a throwaway that only has to differ from `name`.
+            collided = disambiguate_labels({name: name, f"{name}\0": name})[name]
+            # `setdefault`, never an assignment: the same string can also be
+            # ANOTHER favourite's own name (favourites `A` and `A (A)`), and the
+            # plain name is the exact identity -- the enum member, `programName` --
+            # where this form is only the rare collision case.
+            if collided != name:
+                placeholders.setdefault(collided, f"{token} ({token})")
+    except Exception:  # noqa: BLE001 - a dump must degrade, never raise
+        _LOGGER.debug(
+            "Diagnostics debug: disambiguated favourite labels unavailable",
+            exc_info=True,
+        )
+    return placeholders
+
+
+def _mask_favourites(value, placeholders: Mapping):
+    """Replace every string -- key or value -- EQUAL to a favourite name.
+
+    A favourite is a catalogue category filed under the name the user typed
+    (`command_loader._add_favourites`), and that name reaches the dump by several
+    roads: every program enum in `commands`, the program parameter's value and its
+    `settings.*` mirror in `attributes` when a favourite is the active category,
+    `programName` when the device reports the favourite's code, and the published
+    state of the program select and sensor. `program_options` already drops
+    favourites at the source (`ref_programs.program_categories`); this pass is what
+    keeps the rest in step without each section having to know.
+
+    Whole strings only: a substring match would mask every unrelated text that
+    happens to contain a short favourite name. The select's disambiguated label for a
+    favourite is covered as a whole string of its own (see
+    `_favourite_placeholders`). Runs on the output of `_redact`, so the tree holds
+    JSON primitives only.
+    """
+    if not placeholders:
+        return value
+    if isinstance(value, Mapping):
+        return {
+            placeholders.get(key, key) if isinstance(key, str) else key: (
+                _mask_favourites(item, placeholders)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_mask_favourites(item, placeholders) for item in value]
+    if isinstance(value, str):
+        return placeholders.get(value, value)
+    return value
+
+
 def _param_value(param):
     """Scalar current value of a parameter, coerced to a JSON-safe primitive."""
     return _jsonable(getattr(param, "value", None))
@@ -614,7 +775,26 @@ def _param_schema(param) -> dict:
         enum = param_values(param)
         if enum:
             schema["enum"] = enum
+    # A FIXED parameter whose live value has left what its schema fixes: the enum above
+    # is the live value, so without this the dump showed the move as the schema (issue
+    # #115, the vac programme with ECO's machMode "2" over its own "4"). Only for fixed:
+    # an enum or a range moves by design. Omitted when the two agree, so it reads as a
+    # flag.
+    if schema["typology"] == "fixed":
+        declared = _jsonable(getattr(param, "schema_value", None))
+        if declared is not None and not _same_scalar(schema["value"], declared):
+            schema["schema_value"] = declared
     return schema
+
+
+def _same_scalar(left, right) -> bool:
+    """Two schema scalars spelled differently but equal ("65", 65.0) compare equal."""
+    if str(left).strip() == str(right).strip():
+        return True
+    try:
+        return float(left) == float(right)
+    except (TypeError, ValueError):
+        return False
 
 
 def _model_attributes(appliance) -> dict:
@@ -624,11 +804,830 @@ def _model_attributes(appliance) -> dict:
     normalised by the engine), not off the coordinator entry: it is per-model
     and immutable for the session, so it never belongs in the polled snapshot.
     Returns {} for any appliance implementation that does not expose it.
+
+    VERBATIM, and that is a contract rather than an omission. Some of the values the
+    cloud puts here are TRANSPORT ENVELOPES and not data: `optCompatibility` is a
+    base64 JSON document -- the option-incompatibility matrix the hOn app consults
+    before accepting a combination (`isCombinationAllowed` @decomp.txt:1761607), which
+    `_opt_compatibility` below decodes -- and the `remainingTime*` / `suggestedLoad*`
+    family are whole JSON documents shipped inside a string. An envelope survives a
+    length cap the way a sentence survives being cut in half: what arrives still LOOKS
+    like a value, so a reader, and the section built on it, would decode a truncated
+    matrix or fail to decode one with nothing in the dump saying why. A `truncated`
+    sibling flag does not rescue it either, because the reader's next step is a decode
+    rather than a read.
+
+    That is why there is no cap here and why adding one is not a size decision. The
+    scale is measured rather than assumed: the washer captured under
+    apk/dump/roberto_2026-09-11/ ships a SINGLE `remainingTimeMainWash` value of 19731
+    characters through this map, against which a real `optCompatibility` is 1180. Every
+    bound this module declares would destroy the matrix, which
+    `OptCompatibilityVerbatimTest` demonstrates rather than asserts, and
+    `base64.b64decode` with its DEFAULT `validate=False` would not even complain: it
+    silently discards the `***` a mask leaves behind and returns shorter, entirely
+    plausible bytes. The decode below therefore passes `validate=True`, so a masked or
+    trimmed value is REFUSED instead of half-read. Bounding this map is not forbidden;
+    bounding it without exempting the envelopes is, and the test says so out loud.
+
+    The privacy argument `_bounded_text` demands of every other unconstrained cloud
+    string is made here by the SOURCE rather than by a cap: these rows are the vendor's
+    per-MODEL catalogue, one row per thousands of identical appliances, so they carry no
+    per-unit identity to bound. `_redact` still walks them by key name.
     """
     raw = getattr(appliance, "model_attributes", None)
     if not isinstance(raw, Mapping):
         return {}
     return {str(name): value for name, value in raw.items()}
+
+
+# The three sections below turn one opaque cloud datum into something a maintainer can
+# read from a downloaded dump (issue #106). The cloud names a programme option TWICE --
+# a long name in the command schema (`prewash`, `hygiene`, `extraDry`) and a legacy slot
+# (`opt1..opt11`) on the wire -- and the map between the two is per-APPLIANCE cloud data
+# that exists nowhere in the app binary. We send that map back on every command
+# (`applianceOptions`, client/transport/api.py) and, until now, printed none of it; the
+# compatibility matrix that decides which options may be combined shipped as 1180
+# characters of base64 inside `model_attributes` and was equally unreadable.
+#
+# `appliance_options` REPORTS the map, `opt_compatibility` DECODES the matrix, and
+# `option_slots` further down JOINS the two against the command schema. Only the third
+# interprets, and it interprets nothing the first two have not already printed verbatim,
+# which is the property that makes it safe to ship: every row it emits can be rebuilt by
+# hand from two sections of the same file.
+
+# The bounds on `appliance_options`. Placed beside their only consumer rather than in the
+# bounds block near the top of the module, for the same reason `_PROGRAM_MATRIX_MAX_PROGRAMS`
+# is: a cap is only readable next to the thing it caps.
+#
+# Both are runaway guards that cannot reach a real value, and that margin is exactly what
+# lets this section call itself VERBATIM. The widest option map measured anywhere is eight
+# rows (the wash-dryer catalogue fixture @decomp.txt:3495998) and the longest key or value
+# in any capture is `haier_SoakPrewashSelection`, 26 characters. Sixty-four of each is
+# several times what the datum needs -- and a cap a real key never reaches cannot strip a
+# trailing space, which is the single most diagnostic character in the whole block: the
+# dryer captured under apk/dump/roberto_2026-09-11/ is addressed by the slot key `"opt1 "`,
+# space included, and a consumer matching on `"opt1"` finds nothing. Nothing here sorts,
+# strips or normalises; the row order is the cloud's own declaration order, which is the
+# only evidence there is about how a model numbers its slots.
+#
+# The ROW bound announces itself, and as a COUNT rather than a boolean, because three
+# different accidents produce the same hole in the printed map: the cap fired, a key was
+# not renderable as a bounded scalar, or two long keys bounded to the same text and one
+# overwrote the other. A reader needs one fact out of all three -- this map has fewer rows
+# than the cloud sent -- because a missing row HERE reads as an option the appliance does
+# not have, which is the wrong conclusion in the one place a maintainer looks to find out
+# which options exist. The CHARACTER bound needs no flag, for the reason
+# `_CONN_CATEGORY_MAX_CHARS` needs none: a slot key sixty-four characters long is not a
+# key, it is a payload, and the cap is there to stop it becoming one.
+_OPTION_MAP_MAX_ROWS = 64
+_OPTION_TEXT_MAX_CHARS = 64
+
+# "This object exposes no such surface at all", which has to stay distinguishable from
+# "it exposes one and the answer is empty" -- the same distinction `_NO_LAST_UPDATE`
+# draws one section over. A sentinel and not None, because None is itself a value the
+# cloud sends under these keys, and conflating the two would report a cloud that shipped
+# a broken map as an integration that never looked.
+_NO_OPTION_SURFACE = object()
+
+
+def _option_map_block(raw: Mapping) -> dict:
+    """One cloud option mapping (slot -> option name), printed verbatim and classified.
+
+    The classification is the point rather than a convenience: this mapping has three
+    shapes, they mean three different things, and two of them look identical to the eye.
+
+      ``empty``    -- the cloud declared no options for this model.
+      ``identity`` -- every row maps a name to ITSELF. This model does not use the legacy
+                      slots at all and the long names ARE the wire names; the washer under
+                      apk/dump/roberto_2026-09-11/ answers exactly this. It is a POSITIVE
+                      finding, and a reader who cannot tell it from `empty` concludes the
+                      appliance has no options when in fact it has several.
+      ``aliases``  -- at least one row maps a key onto a DIFFERENT name. There are legacy
+                      slots here, and every option name printed anywhere else in this
+                      document has to be translated through this map before it means
+                      anything on the wire.
+
+    The verdict is computed on the RAW pairs, BEFORE `_redact` walks the finished block,
+    and that ordering is load bearing rather than incidental. `_redact` masks on KEY name,
+    so an identity row whose option name collides with one of `_TO_REDACT` prints as
+    `***`; a reader deciding identity-versus-aliases by diffing the printed rows would
+    then read that masked row as an alias. The token cannot be fooled that way, the rows
+    can, so the token is taken first.
+
+    A malformed row -- key or value not a string -- is still PRINTED, because a slot the
+    cloud declared with a null name is itself the finding, but it is counted and it can
+    never make the verdict `identity`: a row that does not carry its own name is a row
+    that still has to be translated. The single case dropped rather than printed is a key
+    `_bounded_text` refuses outright, i.e. a container, because rendering a cloud
+    container under a key of our own choosing is precisely what that helper exists to
+    refuse.
+    """
+    rows: dict = {}
+    malformed = 0
+    identity = True
+    for index, (key, value) in enumerate(raw.items()):
+        # Sliced by ENUMERATION rather than `list(raw.items())[:cap]`: a runaway mapping
+        # must not be materialised into a list just so it can be truncated.
+        if index >= _OPTION_MAP_MAX_ROWS:
+            break
+        well_formed = isinstance(key, str) and isinstance(value, str)
+        if not well_formed:
+            malformed += 1
+        if not (well_formed and key == value):
+            identity = False
+        # `_bounded_text` on BOTH halves, never a bare slice. It masks and only then cuts,
+        # so a MAC straddling the cap arrives as `***` instead of a readable three-and-a-
+        # half-octet fragment; and both halves are bounded because on this mapping both
+        # come from the cloud -- the long name is a VALUE on a slotted model and a KEY on
+        # an identity-mapped one, so bounding one side would leave the same string
+        # unbounded on half the appliances.
+        name = _bounded_text(key, _OPTION_TEXT_MAX_CHARS)
+        if name is None:
+            continue
+        rows[name] = _bounded_text(value, _OPTION_TEXT_MAX_CHARS)
+    block: dict = {
+        "state": "empty" if not raw else "identity" if identity else "aliases",
+        # A container this module OWNS, holding keys the CLOUD chose. That nesting is what
+        # lets the two counters sit BESIDE the map instead of inside it -- the rule
+        # `attributes_last_update_truncated` had to learn the hard way: a reserved key
+        # inside a cloud-keyed map cannot be told apart from an option the vendor happened
+        # to name that.
+        "rows": rows,
+    }
+    if malformed:
+        block["malformed_rows"] = malformed
+    # ONE number for the three ways a row can fail to arrive. Computed against the rows
+    # actually emitted, so a bounding collision is counted even though nothing raised.
+    dropped = len(raw) - len(rows)
+    if dropped:
+        block["rows_dropped"] = dropped
+    return block
+
+
+def _option_mapping(value) -> tuple:
+    """Classify one candidate option mapping: `(state, mapping)`, mapping only when usable.
+
+    `absent` and `unreadable` are kept apart deliberately. The first says the surface is
+    not there -- an appliance object from an older engine, a command history that carried
+    no `applianceOptions`, a JSON null -- and is the ordinary answer on every type with no
+    programme options at all. The second says the surface IS there and holds something
+    that is not a mapping, which is a vendor or engine fault and the only one of the two
+    a maintainer should act on.
+    """
+    if value is _NO_OPTION_SURFACE or value is None:
+        return "absent", None
+    if not isinstance(value, Mapping):
+        return "unreadable", None
+    return "ok", value
+
+
+def _option_surface(owner, name: str) -> tuple:
+    """Read ONE option mapping off a cloud-fed object, or say why there is none.
+
+    Guarded, because these are PROPERTIES on objects the cloud fills rather than fields:
+    `HonAppliance.options` is `dict(self._appliance_model.get("options", {}))`, and
+    `dict()` raises on a payload that sent a string where the model expected an object.
+    `_appliance_block` is called with no try/except around it from either entry point, so
+    a raising property here does not produce a wrong section, it produces no dump at all
+    -- and the dumps that matter most are taken while something is already broken.
+    """
+    try:
+        value = getattr(owner, name, _NO_OPTION_SURFACE)
+    except Exception:  # noqa: BLE001 - a dump must degrade, never raise
+        _LOGGER.debug("Diagnostics debug: reading %s raised", name, exc_info=True)
+        return "unreadable", None
+    return _option_mapping(value)
+
+
+def _last_command_options(attributes: Mapping) -> tuple:
+    """The `applianceOptions` the appliance last ACCEPTED, out of its own command echo.
+
+    Read off the SAME `attributes` mapping the block echoes further down, threaded in
+    rather than re-read from the appliance, for the reason `_freshness` is handed its
+    instants: two reads of one shadow inside one document is two chances for a section
+    and the values it quotes to contradict each other.
+
+    Three hops and ONE guard, and the guard is not theoretical: `attributes` arrives as
+    whatever the coordinator entry carried and `commandHistory` is a cloud envelope
+    inside it, so either `.get` may be a foreign implementation that raises. One try
+    rather than three because there is nothing partial to salvage -- without the envelope
+    there is no map to print.
+    """
+    try:
+        history = (
+            attributes.get("commandHistory") if isinstance(attributes, Mapping) else None
+        )
+        command = history.get("command") if isinstance(history, Mapping) else None
+        raw = (
+            command.get("applianceOptions", _NO_OPTION_SURFACE)
+            if isinstance(command, Mapping)
+            else _NO_OPTION_SURFACE
+        )
+    except Exception:  # noqa: BLE001 - a dump must degrade, never raise
+        _LOGGER.debug("Diagnostics debug: commandHistory unreadable", exc_info=True)
+        return "unreadable", None
+    return _option_mapping(raw)
+
+
+def _catalog_sibling_options(appliance) -> dict:
+    """What became of the `options` sibling at the FIRST level of the commands payload.
+
+    There are TWO copies of the slot map in a `/commands` response and this integration
+    reads the one the official app does not. `HonAppliance.options` reads
+    `applianceModel.options`; the app dereferences `payload.options`, one level up and
+    beside `applianceModel`, in both `formatApplianceCommandsObject`
+    (@decomp.txt:1787183) and `storeModelAndCommandsInDatabase` (@decomp.txt:1786966,
+    which persists it with a literal `'{}'` fallback). Every raw capture in this
+    repository carries BOTH copies -- tests/fixtures/ref_10136/commands.json and
+    apk/dump/ac_live/commands_raw.json have `options` at the top level AND inside
+    `applianceModel` -- and on those two types both are empty, so whether the copies ever
+    DISAGREE on an appliance that uses slots is still unmeasured. That question is the
+    only reason this row exists, and `read` alone cannot answer it.
+
+    The first-level copy does not survive the loader, and it does not survive it quietly.
+    `_hydrate` pops only `applianceModel`; everything else reaches `_get_commands`, which
+    treats each remaining top-level key as a command. `options` is a dict with neither
+    `description` nor `protocolType`, so `_parse_categories` descends into it and
+    `_parse_command` writes every non-dict LEAF to `self._additional_data["options"]` in
+    turn, last write winning. Measured by driving the real loader:
+
+        {"opt1 ": "prewash", "opt2": "hygiene", "opt8": "acquaplus"} -> 'acquaplus'
+        {"nightWashStatus": "nightWashStatus"}                       -> 'nightWashStatus'
+        {"opt1": {"a": 1}}                                           -> 1
+        {}                                                           -> no key at all
+        "opt1" / ["opt1"] / None                                     -> stored verbatim
+
+    So this row can only ever say that a sibling EXISTED, never what it said, and its
+    vocabulary is written to promise no more than that. `absent` is genuinely ambiguous
+    -- no sibling, or an empty one -- and the state says so rather than claiming the
+    cloud sent nothing. That ambiguity is a defect of the engine, documented here and
+    deliberately not repaired from a diagnostics patch.
+
+    `mapping` is unreachable today and is not dead code: it is what this row prints the
+    day the loader lifts `options` out of the candidate the way it already lifts
+    `applianceModel`, and a section that had to be rewritten to notice that fix is a
+    section nobody updates.
+    """
+    state, extra = _option_surface(appliance, "additional_data")
+    if extra is None:
+        # `unavailable` rather than `absent`: the appliance object exposes no
+        # `additional_data` at all, which is a statement about THIS integration and not
+        # about what the cloud sent. Conflating the two would report a vendor fact we
+        # never observed.
+        return {"state": "unavailable" if state == "absent" else "unreadable"}
+    try:
+        value = extra.get("options", _NO_OPTION_SURFACE)
+    except Exception:  # noqa: BLE001 - `additional_data` is a cloud-filled mapping
+        return {"state": "unreadable"}
+    if value is _NO_OPTION_SURFACE:
+        return {"state": "absent"}
+    if isinstance(value, Mapping):
+        return dict(_option_map_block(value), state="mapping")
+    # `residue` is null for a container the bound refuses: the state already says a
+    # sibling was there, and printing a cloud container through a mask that only
+    # recognises MACs is what `_bounded_text` exists to prevent.
+    return {"state": "mangled", "residue": _bounded_text(value, _OPTION_TEXT_MAX_CHARS)}
+
+
+def _well_formed_pairs(raw):
+    """The `str -> str` rows of a mapping, or None when there are none to compare.
+
+    The comparison token below is built from THESE and not from the printed rows, so
+    that an agreement can never be a coincidence: the printed rows are bounded, so two
+    distinct long names sharing a 64-character prefix would compare equal, and two
+    malformed rows of different shapes compare equal once both have been coerced to
+    text. None rather than `{}` for the empty case, so "nothing to compare" reaches the
+    caller as its own answer and two silences are never reported as agreement.
+    """
+    if raw is None:
+        return None
+    pairs = {
+        key: value
+        for key, value in raw.items()
+        if isinstance(key, str) and isinstance(value, str)
+    }
+    return pairs or None
+
+
+def _appliance_options(appliance, attributes: Mapping) -> dict:
+    """The slot -> option-name map the cloud uses for this appliance (issue #106).
+
+    The subject is a per-APPLIANCE datum that exists nowhere in the app binary. The
+    static tables in the decompiled app are keyed by appliance TYPE and override each
+    other (`anticrease` is `opt3` generically and `opt1` for dryers, @decomp.txt:975010
+    and 975018), the slots COLLIDE across families (`opt1` is `prewash` on a washer and
+    `threeInOne` on a dishwasher, @decomp.txt:974978 against 1010136), and the tables
+    contradict one another on the dishwasher entries issue #106 is actually about. Only
+    the cloud knows, only this map carries it, and we transmit it on every single command
+    without ever having shown a maintainer what we were transmitting.
+
+    Three sources, because each answers something the others cannot:
+
+      ``read``            what THIS integration holds and sends. The section's subject.
+      ``last_command``    the echo in `attributes.commandHistory.command.applianceOptions`
+                          -- the map actually attached to the last command the appliance
+                          accepted.
+      ``catalog_sibling`` what became of the copy the official app reads instead of ours
+                          (see `_catalog_sibling_options`): the only witness to whether
+                          we are reading the right one of the two.
+
+    `last_command` repeats bytes `attributes` already prints -- 109 of them on the dryer
+    under apk/dump/roberto_2026-09-11/ -- and it earns the repetition twice over. It is
+    the only source that can be INDEPENDENT of our catalogue read, when the last command
+    came from the phone rather than from here; and without lifting it out of a nested
+    envelope there is no `read_vs_last_command` at all.
+
+    That verdict is honest in one direction only, and the docstring would rather say so
+    than have a reader over-trust it: when we issued the last command ourselves,
+    `applianceOptions` simply IS `appliance.options`, so `match` can be tautological --
+    and we cannot tell, because our device payload is indistinguishable from the app's.
+    `differs` never is, and `differs` is the finding: a stale catalogue, a cache serving
+    a map the cloud has since changed, or the two cloud copies disagreeing. The token is
+    computed on the raw well-formed pairs, before bounding, so a shared prefix cannot be
+    reported as equality.
+
+    Emitted for EVERY type, even when all three sources are mute. "The cloud told us
+    nothing about options for this appliance" is an answer issue #106 needs as often as a
+    populated map is, and a section that vanished when empty would leave a reader unable
+    to tell a silent cloud from a dump taken before this section existed.
+    """
+    read_state, read_raw = _option_surface(appliance, "options")
+    last_state, last_raw = _last_command_options(attributes)
+
+    read_pairs = _well_formed_pairs(read_raw)
+    last_pairs = _well_formed_pairs(last_raw)
+    if read_pairs is None or last_pairs is None:
+        verdict = "unknown"
+    else:
+        verdict = "match" if read_pairs == last_pairs else "differs"
+
+    def block(state, raw):
+        # The SAME key set whether or not there was a map, so a field-by-field diff
+        # between two downloads of one issue stays meaningful even when a source fell
+        # silent between them.
+        return {"state": state, "rows": {}} if raw is None else _option_map_block(raw)
+
+    return {
+        "read": block(read_state, read_raw),
+        "last_command": block(last_state, last_raw),
+        "catalog_sibling": _catalog_sibling_options(appliance),
+        "read_vs_last_command": verdict,
+    }
+
+
+# How many `/history` entries the dump prints, newest first.
+_COMMAND_HISTORY_SHOWN = 10
+
+
+def _history_moment(entry: Mapping) -> datetime | None:
+    """When one `/history` entry was issued: `command.timestamp`, else `timestampAccepted`."""
+    try:
+        command = entry.get("command")
+        candidates = (
+            command.get("timestamp") if isinstance(command, Mapping) else None,
+            entry.get("timestampAccepted"),
+        )
+    except Exception:  # noqa: BLE001 - a dump must degrade, never raise
+        return None
+    for raw in candidates:
+        moment = _as_utc(_parse_cloud_moment(raw), True)
+        if moment is not None:
+            return moment
+    return None
+
+
+def _history_recovery(appliance) -> dict | None:
+    """{command name: how the last catalog load chose the category it restored}.
+
+    The engine's `HonAppliance.history_recovery`: `program`, `category`,
+    `programName`, `prCode` or `machMode` name the discriminant, `default` means the
+    values went on the default category, `none` that nothing was recovered. Issue
+    #115: `commands` showed a category active and could not say why.
+
+    None for an engine without the property (or one that raises), so that it is not
+    read as {} -- a load that recovered nothing.
+    """
+    try:
+        raw = getattr(appliance, "history_recovery", None)
+    except Exception:  # noqa: BLE001 - a dump must degrade, never raise
+        _LOGGER.debug("Diagnostics debug: history recovery unreadable", exc_info=True)
+        return None
+    if not isinstance(raw, Mapping):
+        return None
+    return {str(name): str(how) for name, how in raw.items()}
+
+
+def _command_history_block(appliance) -> dict:
+    """The last commands the cloud recorded for this appliance, from ANY client.
+
+    Issue #112 is why this exists. The official app's `startProgram` payload is the
+    ground truth for what an option is called and what value it takes, and until now a
+    dump could only show it through `attributes.commandHistory`: ONE slot, its
+    timestamps updated by every command but its body only by a start or a stop (seen
+    live on an air conditioner, 2026-10-01), and reset to null by the cloud between
+    two of the reporter's dumps. The engine already downloads the `/history` list at
+    every catalog load to recover the last-used programme; this prints it.
+
+    The list is the one of the last catalog load (setup or reload), not of this
+    instant: a command issued since then is absent until the integration reloads.
+
+    Newest first by `command.timestamp` (else `timestampAccepted`), the order the cloud
+    itself sends (2 beta7 dumps out of 2; 38 same-phone pairs out of 40 in
+    hon-test-data); entries without a readable instant follow in the order received.
+    Each entry is printed whole. `_redact`, which runs over the finished block, masks
+    `macAddress`, `transactionId`, `mobileId` and the table keys
+    `PK`/`SK`/`SK_Secondary`, and the MAC pattern in every string value.
+
+    The same four keys in every state, so two dumps of one issue stay diffable.
+    """
+    try:
+        raw = getattr(appliance, "command_history", _NO_OPTION_SURFACE)
+    except Exception:  # noqa: BLE001 - a dump must degrade, never raise
+        _LOGGER.debug("Diagnostics debug: command history unreadable", exc_info=True)
+        raw = None
+    if raw is _NO_OPTION_SURFACE:
+        # An engine without the property: a statement about THIS integration, not
+        # about what the cloud sent.
+        return {"state": "unavailable", "total": None, "shown": 0, "entries": []}
+    if not isinstance(raw, list):
+        return {"state": "unreadable", "total": None, "shown": 0, "entries": []}
+    dated: list[tuple[datetime, int, Mapping]] = []
+    undated: list[Mapping] = []
+    for index, entry in enumerate(raw):
+        if not isinstance(entry, Mapping):
+            continue
+        moment = _history_moment(entry)
+        if moment is None:
+            undated.append(entry)
+        else:
+            dated.append((moment, index, entry))
+    # Newest first; on equal instants the order received is kept.
+    dated.sort(key=lambda item: (item[0], -item[1]), reverse=True)
+    shown = [entry for _, _, entry in dated] + undated
+    shown = shown[:_COMMAND_HISTORY_SHOWN]
+    return {
+        "state": "ok" if shown else "empty",
+        "total": len(raw),
+        "shown": len(shown),
+        "entries": shown,
+    }
+
+
+# The window in which `timestampExecuted - timestampAccepted` of the shadow's
+# `commandHistory` slot reads as "the command reached the device". Measured over every
+# distinct pair in diagnostics/, apk/dump/ and the live AC probe of 2026-10-01
+# (apk2/analysis/issue115-hw/decisioni/9-prova-ac-mik.md): 44 deliveries between 0.6
+# and 2.6 s, 0 s on the sparse setParameters the AC never received. The floor sits
+# between the shortest delivery and the one unexplained 0.1 s of that probe; the
+# ceiling is about four times the longest delivery, so a slow link still reads as
+# delivered while two instants written by two different commands do not.
+_DELIVERED_MIN_GAP_S = 0.5
+_DELIVERED_MAX_GAP_S = 10.0
+
+_LAST_COMMAND_CAVEAT = (
+    "About the last command the cloud accepted, of any kind. The `command` body in"
+    " attributes.commandHistory may belong to an earlier command: the cloud rewrites"
+    " it only on startProgram and stopProgram, while the two instants move with every"
+    " command, setParameters included. Delivered means it reached the device, not"
+    " that the device applied it."
+)
+
+
+def _last_command_delivery(attributes: Mapping) -> dict:
+    """Whether the last command the cloud accepted reached the appliance.
+
+    Read off `attributes.commandHistory`, the shadow's one-slot echo, and only off
+    its two instants. Measured live on an AC (issue #115, D9): for a command the
+    cloud never forwarded, `timestampExecuted` equals `timestampAccepted` (4 of 4);
+    for one that reached the device it follows by 0.7-1.2 s. Reaching the device is
+    not being applied: a sparse `{tempSel, operationName}` arrived in about 1 s and
+    the AC left the setpoint where it was.
+
+    `delivered` for a gap inside `_DELIVERED_MIN_GAP_S`..`_DELIVERED_MAX_GAP_S`,
+    `not_delivered` for a gap of exactly zero, `unknown` for everything else. A
+    NEGATIVE gap is not a delivery problem: a later command moved only
+    `timestampAccepted` (issue #106 beta2, -6408.9 s; three `/history` rows of
+    issue #112), so the two instants belong to two different commands.
+
+    The instants are parsed and re-rendered, never echoed, as in `_conn_event_row`.
+    The same five keys in every state, so two dumps of one issue stay diffable.
+    """
+    accepted = executed = None
+    try:
+        slot = (
+            attributes.get("commandHistory") if isinstance(attributes, Mapping) else None
+        )
+        if isinstance(slot, Mapping):
+            accepted = _as_utc(_parse_cloud_moment(slot.get("timestampAccepted")), True)
+            executed = _as_utc(_parse_cloud_moment(slot.get("timestampExecuted")), True)
+    except Exception:  # noqa: BLE001 - a dump must degrade, never raise
+        _LOGGER.debug("Diagnostics debug: commandHistory unreadable", exc_info=True)
+        accepted = executed = None
+    accepted_text = _stamp_text(accepted)
+    executed_text = _stamp_text(executed)
+    gap = verdict = None
+    if accepted_text is not None and executed_text is not None:
+        try:
+            gap = round((executed - accepted).total_seconds(), 3)
+        except Exception:  # noqa: BLE001 - a foreign datetime subclass
+            gap = None
+    # An anonymised capture writes every instant at the epoch (tests/fixtures/
+    # ref_10136): two equal placeholders say nothing about a delivery.
+    if any(moment is not None and moment.year <= 1970 for moment in (accepted, executed)):
+        gap_read = None
+    else:
+        gap_read = gap
+    if gap_read == 0:
+        verdict = "not_delivered"
+    elif gap_read is not None and _DELIVERED_MIN_GAP_S <= gap_read <= _DELIVERED_MAX_GAP_S:
+        verdict = "delivered"
+    return {
+        "accepted": accepted_text,
+        "executed": executed_text,
+        "gap_s": gap,
+        "verdict": verdict or "unknown",
+        "caveat": _LAST_COMMAND_CAVEAT,
+    }
+
+
+# The model attribute `opt_compatibility` decodes, spelled as the cloud spells it. Named
+# rather than inlined because two places have to agree on it: the read below, and the
+# test that proves the value still reaches this module undamaged.
+_OPT_COMPAT_ATTR = "optCompatibility"
+
+# The ONE bound on `opt_compatibility`, applied to the base64 SOURCE and to nothing else.
+#
+# One cap, upstream of every allocation, is the whole design: bounding the source bounds
+# the decoded bytes, the parsed document, `programs`, `vocabulary` and every subtree
+# `duplicate_keys` quotes, since all of them are derived from those bytes and none can
+# exceed them by more than a small constant. A second cap further down would buy nothing
+# and would add a second place where this section could cut a cloud key in half.
+#
+# It REFUSES rather than truncates, which is the opposite of what every other bound in
+# this module does, and the difference is not a preference. Everything else capped here
+# is a LIST whose first N rows are still true after the cut. This is a single base64
+# blob, and half a blob is not half a matrix: it is either a parse error that looks like
+# a cloud bug which is not there, or -- worse -- a shorter matrix that decodes cleanly
+# and quietly asserts constraints the appliance never declared. Measured on the real
+# value: dropping 40 characters still decodes, under `validate=True`, to 855 perfectly
+# well-formed bytes. So above the cap the section says `too_large` and prints the size,
+# which is the honest answer, and leaves the untouched base64 visible one key above.
+#
+# 24576 is about twenty times the only real value ever captured (1180 characters, the
+# dishwasher in diagnostics/issue106-dumps/), so it cannot bite an appliance anyone has
+# dumped, and it still stops a runaway attribute from putting 18 KB of decoded JSON into
+# a file a maintainer reads by eye.
+_OPT_COMPAT_MAX_SOURCE_CHARS = 24576
+
+
+class _JsonPairs(tuple):
+    """The key/value pairs of ONE JSON object, in wire order, duplicates intact.
+
+    `json.loads(..., object_pairs_hook=...)` is the only way to SEE a duplicate key at
+    all -- by the time a dict exists the earlier occurrence is already gone -- but the
+    hook is called bottom-up and is told nothing about where in the document it sits, so
+    it cannot report a path. The obvious repair (record duplicates in a side table keyed
+    by `id()` and match them up during a later walk) is unsound on this very payload: the
+    values a duplicate discards are unreachable from the finished tree, get collected,
+    and their `id()` is then free to be reused by an unrelated dict.
+
+    So the hook stores pairs and decides nothing; `_collapse_duplicates` walks the result
+    top-down with the path in hand and does all the collapsing in one pass. A tuple
+    SUBCLASS rather than a bare tuple purely so `isinstance` can tell a JSON object from
+    a JSON array: a `list` is the array, a `_JsonPairs` is the object, and nothing
+    downstream can confuse the two.
+    """
+
+    __slots__ = ()
+
+
+def _collapse_duplicates(node, path: tuple, duplicates: list):
+    """Turn `_JsonPairs` into plain dicts, recording every key the collapse eats.
+
+    Last occurrence wins, because that is what `json.loads` does, what `JSON.parse` does,
+    and therefore what the hOn app itself acts on. The purpose here is not to AVOID the
+    collapse -- a dict cannot hold two `opt5` keys and neither can the JSON this module
+    emits -- but to make it visible, so a reader of `programs` knows whether the map in
+    front of them is the whole matrix or the part of it that survived a parser.
+
+    Each record carries the path of the CONTAINING object, the key, the occurrence count,
+    the subtree that won and the subtrees that lost, in wire order. `dropped` is the
+    load-bearing field: without it the section would say three constraints were lost and
+    not which three, which is a footnote rather than a finding.
+
+    The path is a LIST of segments and never a joined string, because the first-level
+    keys of this document are pipe-separated programme-id lists and the cloud is free to
+    put any character in them -- including whichever separator a joined path would have
+    picked. Child paths under a duplicated key carry the occurrence index (`opt5[0]`,
+    `opt5[1]`) while the record itself uses the bare key: three lines, and they remove a
+    real ambiguity, since a duplicate nested inside a LOSING occurrence would otherwise
+    be filed under a path identical to one inside the winning occurrence -- in the one
+    section whose entire job is telling apart what survived from what did not.
+    """
+    if isinstance(node, _JsonPairs):
+        counts: dict = {}
+        for key, _value in node:
+            counts[key] = counts.get(key, 0) + 1
+        occurrence: dict = {}
+        collapsed: dict = {}
+        superseded: dict = {}
+        for key, value in node:
+            index = occurrence.get(key, 0)
+            occurrence[key] = index + 1
+            segment = key if counts[key] == 1 else f"{key}[{index}]"
+            child = _collapse_duplicates(value, path + (segment,), duplicates)
+            if key in collapsed:
+                superseded.setdefault(key, []).append(collapsed[key])
+            collapsed[key] = child
+        # Emitted after the loop, so `kept` is the FINAL winner and not whichever
+        # occurrence happened to be current when the duplicate was first noticed.
+        for key, count in counts.items():
+            if count > 1:
+                duplicates.append(
+                    {
+                        "path": list(path),
+                        "key": key,
+                        "count": count,
+                        "kept": collapsed[key],
+                        "dropped": superseded.get(key, []),
+                    }
+                )
+        return collapsed
+    if isinstance(node, list):
+        return [
+            _collapse_duplicates(item, path + (str(index),), duplicates)
+            for index, item in enumerate(node)
+        ]
+    return node
+
+
+def _opt_compatibility_vocabulary(programs) -> list:
+    """Every OPTION name the matrix mentions, at any depth, de-duplicated and sorted.
+
+    Its own function rather than an expression inside the section, because it is the seam
+    `option_slots` needs: that section's `in_matrix` column is a membership test against
+    exactly this set, and a second definition of "an option the matrix knows" living over
+    there is how the two sections would eventually disagree inside one document.
+
+    The walk starts INSIDE each programme group and never at the group keys themselves:
+    the first level is `"<functionalId>|<functionalId>|..."`, a list of programme ids, and
+    only what hangs beneath it is an option name. Everything below that first level IS an
+    option name regardless of depth -- depth 1 means "unavailable for these programmes",
+    depth 2 a forbidden pair, depth 3 a forbidden triple, and all three spell the option
+    identically (`isCombinationAllowed` @decomp.txt:1761723-1761785).
+
+    Deliberately NOT filtered to `opt<N>`. The real dishwasher matrix mixes six legacy
+    slots with one full parameter name -- `opt2 opt3 opt4 opt5 opt7 opt8 tabStatus` -- so
+    a prefix filter would silently drop a name that is in the matrix and in the command
+    schema both, which is precisely the kind of row `option_slots` exists to match.
+    """
+    seen: dict = {}
+
+    def walk(node) -> None:
+        if not isinstance(node, Mapping):
+            return
+        for key, value in node.items():
+            seen[str(key)] = None
+            walk(value)
+
+    if isinstance(programs, Mapping):
+        for group in programs.values():
+            walk(group)
+    return sorted(seen)
+
+
+def _opt_compatibility(model_attributes: Mapping) -> dict:
+    """`optCompatibility`, decoded: which option combinations the model forbids (#106).
+
+    The cloud ships the compatibility matrix as ONE base64 string inside
+    `applianceModel.attributes`, and until now the dump printed it exactly as it arrived:
+    1180 opaque characters carrying the answer to "why can this programme not have
+    extraDry" and revealing none of it.
+
+    This is the matrix the hOn app itself consults. `isCombinationAllowed`
+    (@decomp.txt:1761607) runs `JSON.parse` on this very value, unwraps `functionalId`
+    when present and otherwise uses the root object, keeps the groups whose
+    `"<id>|<id>|..."` key contains the selected programme's `functionalId`, and then reads
+    the literal `"0"` at three depths: depth 1 says the option is unavailable for those
+    programmes, depth 2 a forbidden pair, depth 3 a forbidden triple. It also refuses
+    outright any combination longer than three ('The Maximum number of handled
+    combinations is 3', @decomp.txt:1761662), so a matrix nested deeper than that carries
+    constraints the app can never reach -- worth knowing before anyone reads a fourth
+    level as meaningful.
+
+    `programs` is the COLLAPSED matrix and `duplicate_keys` is what that costs. The one
+    real capture is malformed: the object under `"9|12"` declares `opt5` twice and `opt8`
+    three times, so there are two different true answers to "what does this model forbid"
+    -- what the cloud WROTE, and what any JSON parser actually SEES -- and a section
+    emitting one without naming the other would be lying about it. The collapsed view is
+    printed because it is the one the appliance behaves according to (the app loses those
+    three constraints too, so a maintainer reproducing a user's refused combination must
+    reason about the collapsed matrix or they are debugging a machine that does not
+    exist), and because it is the only one JSON can represent without turning every value
+    into a list for the sake of two keys on one appliance. `duplicate_keys` then quotes
+    the losing subtrees verbatim, so nothing the cloud wrote is missing from the section
+    -- it is merely in two places, and the section says which.
+
+    `keyed_by` reports which of the app's two entry branches the document took. A reader
+    lining this section up against `isCombinationAllowed` needs to know, and the shape of
+    `programs` alone is not a reliable way to find out.
+
+    DEGRADATION. Every failure costs this section and nothing else, and `error` names the
+    stage that refused with the sizes beside it wherever they are known, so even a refusal
+    says "there is a matrix here, it is this big, I would not read it".
+
+    `validate=True` on the decode is not a nicety, it is half of the defence stated in
+    `_model_attributes`. With the default `validate=False`, `b64decode` DISCARDS every
+    character outside the alphabet instead of complaining, so a value some future caller
+    has run through `_bounded_text` decodes without a murmur into shorter, entirely
+    plausible bytes. Measured on the real value: `value[:600] + "***"` yields 450 bytes
+    and no exception by default, and `binascii.Error` with `validate=True`.
+
+    And `validate=True` alone is NOT enough, which is why the JSON parse has its own arm:
+    a cut landing on a four-character boundary is still perfectly valid base64. Measured:
+    dropping 40 characters decodes cleanly and is caught only by `json.loads`; dropping
+    41, 42 or 43 is caught by the padding check. Neither guard covers the other's case.
+
+    The trailing broad guard is load bearing too, not decoration. `json.loads` raises
+    `RecursionError` -- a `RuntimeError`, which `except ValueError` does NOT catch -- on a
+    deeply nested document, and a document comfortably under the cap above reaches it:
+    `('{"a":' * 1200) + '1' + ('}' * 1200)` is 9604 base64 characters and takes the parse
+    down. Without this arm one absurd catalogue row would cost the reporter the whole file.
+
+    Whitespace is stripped from the ENDS of the source and only from the ends. The cloud
+    demonstrably ships padded keys elsewhere -- `"opt1 "`, trailing space included, under
+    apk/dump/roberto_2026-09-11/ -- so refusing a value over a stray newline would be
+    refusing it over the vendor's own habit; and stripping cannot hide the failure this
+    section guards, because `_bounded_text` writes `***`, which is not whitespace and
+    still raises.
+
+    Returns `{}` when the attribute is absent, so the section stays out of the dump for
+    every model with no matrix rather than emitting an empty shape a reader would try to
+    interpret.
+    """
+    if not isinstance(model_attributes, Mapping):
+        return {}
+    raw = model_attributes.get(_OPT_COMPAT_ATTR)
+    if raw is None:
+        return {}
+    # A non-string is reported as a SHAPE rather than coerced: `str()` on a dict would
+    # produce a repr that fails the decode and arrive as `invalid_base64`, blaming the
+    # encoding for a value that was never encoded.
+    if not isinstance(raw, str):
+        return {"error": "not_text"}
+    source = raw.strip()
+    if not source:
+        return {"error": "empty"}
+    chars = len(source)
+    if chars > _OPT_COMPAT_MAX_SOURCE_CHARS:
+        return {"error": "too_large", "source_chars": chars}
+    try:
+        decoded = base64.b64decode(source, validate=True)
+    except (binascii.Error, ValueError):
+        return {"error": "invalid_base64", "source_chars": chars}
+    # Printed on every outcome from here down, refusal included. They are what lets a
+    # reader tell a matrix this code could not read from a matrix that was not there, and
+    # what a maintainer compares against the base64 sitting one key above when they
+    # suspect something upstream has started trimming it.
+    sizes = {"source_chars": chars, "decoded_bytes": len(decoded)}
+    try:
+        text = decoded.decode("utf-8")
+    except UnicodeDecodeError:
+        return {"error": "invalid_utf8", **sizes}
+    try:
+        parsed = json.loads(text, object_pairs_hook=_JsonPairs)
+        duplicates: list = []
+        document = _collapse_duplicates(parsed, (), duplicates)
+    except ValueError:
+        return {"error": "invalid_json", **sizes}
+    except Exception:  # noqa: BLE001 - a dump must degrade, never raise
+        # `RecursionError`, and whatever else a catalogue nobody has seen can invent. See
+        # the docstring: this arm is reachable with a payload well under the cap above.
+        _LOGGER.debug("Diagnostics debug: optCompatibility unreadable", exc_info=True)
+        return {"error": "unreadable", **sizes}
+    if not isinstance(document, Mapping):
+        return {"error": "not_an_object", **sizes}
+    # The app's own entry branch, reproduced rather than improved on: `r13 =
+    # r14.functionalId; if (!r13) -> r14` (@decomp.txt:1761741). The test is
+    # `isinstance(..., Mapping)` and NOT truthiness, because in JavaScript an EMPTY
+    # object is truthy -- so a `"functionalId": {}` is unwrapped there and must be
+    # unwrapped here, while a null or an empty string is falsy in both languages and
+    # falls through to the root. Getting this backwards would make the section disagree
+    # with the app on exactly the malformed catalogue it exists to explain.
+    inner = document.get("functionalId")
+    keyed_by = "functionalId" if isinstance(inner, Mapping) else None
+    programs = inner if keyed_by else document
+    return {
+        **sizes,
+        "keyed_by": keyed_by,
+        "programs": programs,
+        "vocabulary": _opt_compatibility_vocabulary(programs),
+        # A SIBLING of `programs` rather than a key inside it, for the reason
+        # `per_program_truncated` is one: every key of `programs` is a cloud-chosen list
+        # of programme ids, so a reserved entry there could not be told apart from a group
+        # the cloud actually named that. Emitted only when it has something to say.
+        **({"duplicate_keys": duplicates} if duplicates else {}),
+    }
 
 
 def _command_schema(appliance) -> dict:
@@ -727,7 +1726,10 @@ def _command_history(appliance) -> list:
     (device block, transactionId, mobileId) are dropped or redacted -- transactionId
     embeds the full MAC.
     """
-    history = getattr(appliance, "command_history", None)
+    try:
+        history = getattr(appliance, "command_history", None)
+    except Exception:  # noqa: BLE001 - a dump must degrade, never raise
+        return []
     if not isinstance(history, (list, tuple)):
         return []
     out: list = []
@@ -762,6 +1764,667 @@ def _command_history(appliance) -> list:
             }
         )
     return out
+# The two bounds on `program_options`. Placed here rather than in the bounds block near
+# the top of the module for the same reason `_CONN_CATEGORY_MAX_CHARS` is: they are only
+# meaningful next to the section that reads them.
+#
+# The PROGRAM cap is a malformed-catalogue backstop and not a summary. The largest real
+# catalogue this repository has measured is 154 categories on a washer, so 256 cannot
+# truncate any appliance seen so far and still stops a runaway schema from turning a
+# support artifact into something nobody can open. When it does bite, the sibling
+# `per_program_truncated` flag says so -- silence about a dropped row would read as an
+# appliance that simply has fewer programs, which is exactly the wrong conclusion for the
+# section a maintainer uses to decide what a program supports. Sorted order is kept so the
+# programs retained are deterministic and two dumps stay diffable.
+_PROGRAM_MATRIX_MAX_PROGRAMS = 256
+
+# The bound on the one CLOUD-CONTROLLED string this section prints: the value a program
+# prescribes for an option. Real ones are a temperature, a spin speed, a flag or a single
+# word (`dashboard`, `download`, `series`), so 64 characters is already several times more
+# than any of them needs. No truncation flag, and for the same reason
+# `_CONN_CATEGORY_MAX_CHARS` needs none: a prescribed value long enough to be cut is not a
+# value, it is a payload, and the cap exists to stop it becoming one rather than to
+# summarise it. Applied through `_bounded_text`, which masks before it cuts.
+_PROGRAM_MATRIX_VALUE_MAX_CHARS = 64
+
+# The bound on every collection `_program_rules_digest` prints: the node's keys, each
+# branch's targets, each stain map and each map nested in one. The app's stain vocabulary
+# is 35 names (`stainTypeKey` on the HW90-B14387TU1-S of issue #112) and the code range
+# 0..26, so 64 entries cannot cut a real one; past it the cut is named in `truncated`.
+_PROGRAM_RULES_MAX_ENTRIES = 64
+
+# The bound on a KEY of a rule map. Those keys are the stain conditions, codes joined by
+# `|` (`extractTempOrTimeValue` @1391671): all 26 native codes are 68 characters and all
+# 35 codes would be 95, so the 64 of `_PROGRAM_MATRIX_VALUE_MAX_CHARS` cut real ones --
+# and 1..25 (65) shared its 64-character prefix with 1..26, so one rule overwrote the
+# other (PR #120 review). 256 holds every real key whole.
+_RULE_KEY_MAX_CHARS = 256
+
+# The rules keyed by stainType that `checkStainConditions` reads beside the name -> code
+# maps (apk2 decomp.txt:1390611-1390960): the temperature and the added wash time per stain.
+_STAIN_RULE_TARGETS = ("temp", "addWashDefaultTime")
+
+
+def _rule_text(value, limit: int) -> tuple[str | None, bool]:
+    """`_bounded_text`, plus whether anything was lost: cut short, or not a scalar.
+
+    `None` and `""` are values the schema really holds (`""` is the dryLevel sentinel), so
+    they print as themselves rather than reading as lost.
+    """
+    if value is None or (isinstance(value, str) and not value):
+        return value, False
+    text = _bounded_text(value, limit)
+    if text is None:
+        return None, True
+    full = _scalar_text(value)
+    return text, full is not None and len(full) > limit
+
+
+def _rule_keys(branch) -> tuple[list[str] | None, bool]:
+    """The top-level keys of one rule branch in sorted order, and whether any was cut.
+
+    None when the branch is not a map. At most `_PROGRAM_RULES_MAX_ENTRIES` keys, each
+    bounded; a key cut short, left out, or printing like an earlier one counts as a cut.
+    """
+    if not isinstance(branch, Mapping):
+        return None, False
+    cut = len(branch) > _PROGRAM_RULES_MAX_ENTRIES
+    keys: list[str] = []
+    for key in sorted(branch, key=str)[:_PROGRAM_RULES_MAX_ENTRIES]:
+        text, lost = _rule_text(key, _PROGRAM_MATRIX_VALUE_MAX_CHARS)
+        if text is None or text in keys:
+            cut = True
+            continue
+        keys.append(text)
+        cut = cut or lost
+    return keys, cut
+
+
+def _rule_map(entries: Mapping, value_fn) -> tuple[dict, bool]:
+    """A rule map as printable data, and whether anything was left out.
+
+    At most `_PROGRAM_RULES_MAX_ENTRIES` entries in key order, keys bounded at
+    `_RULE_KEY_MAX_CHARS`. Two keys that print alike keep the FIRST one: the second is a
+    cut, never a silent overwrite. `value_fn` prints each value and says if it lost any.
+    """
+    cut = len(entries) > _PROGRAM_RULES_MAX_ENTRIES
+    printed: dict = {}
+    items = sorted(entries.items(), key=lambda item: str(item[0]))
+    for key, value in items[:_PROGRAM_RULES_MAX_ENTRIES]:
+        text, key_lost = _rule_text(key, _RULE_KEY_MAX_CHARS)
+        shown, value_lost = value_fn(value)
+        if text is None or text in printed or (value_lost and shown is None):
+            cut = True
+            continue
+        printed[text] = shown
+        cut = cut or key_lost or value_lost
+    return printed, cut
+
+
+def _rule_scalar(value) -> tuple[str | None, bool]:
+    """A value inside a leaf map: a bounded scalar only, a deeper map is left out."""
+    return _rule_text(value, _PROGRAM_MATRIX_VALUE_MAX_CHARS)
+
+
+def _rule_leaf(value) -> tuple:
+    """One rule value: a bounded scalar, or one flat map of them (see `_rule_map`)."""
+    if isinstance(value, Mapping):
+        return _rule_map(value, _rule_scalar)
+    return _rule_scalar(value)
+
+
+def _program_rules_digest(parameter) -> dict | None:
+    """The `programRules` node of one program, as far as the stain selector reads it (#112).
+
+    `rule_targets` is the ENGINE's reading of the node, and the engine reads `enumValues`
+    only when the node has no `fixedValue` (`HonCommand._create_parameters`), so a stain map
+    kept in `enumValues` beside a `fixedValue` never showed. The hOn app reads both: the
+    stain options are `stainTypeKey` mapped through `{...enumValues.stainType.native,
+    ...extended}` (name -> code), and the temperature and added wash time per stain come
+    from `temp.stainType` / `addWashDefaultTime.stainType` of `fixedValue` when the node has
+    one, else of `enumValues` (`checkStainConditions` @1390611, `getStainsElement`
+    @1391736). Without the map every stain is `Number(undefined)`: the app's own start of
+    `iot_wash_bathrobe` on that washer carried `stainType "NaN"` and `temp "NaN"`.
+
+    Printed here: the node's keys, both branches' top-level targets, and -- only when there
+    is any -- the stain maps and the two stain rules of the branch the app picks. Catalogue
+    vocabulary, every key and value bounded through `_bounded_text`, every collection cut
+    at `_PROGRAM_RULES_MAX_ENTRIES` in sorted order. Nothing is dropped in silence: a cut
+    of the node's keys or of a branch's targets is named in the rule's `truncated`
+    (`keys`, `fixedValue`, `enumValues`), a cut anywhere in a stain map -- itself, a key,
+    or a map nested in it -- in the stain block's `truncated`. None for a program without
+    the node.
+    """
+    node = getattr(parameter, "schema_node", None)
+    if not isinstance(node, Mapping):
+        return None
+    keys, keys_cut = _rule_keys(node)
+    digest: dict = {"keys": keys or []}
+    rules_truncated: list[str] = ["keys"] if keys_cut else []
+    for branch_name in ("fixedValue", "enumValues"):
+        targets, targets_cut = _rule_keys(node.get(branch_name))
+        if targets is not None:
+            digest[branch_name] = targets
+            if targets_cut:
+                rules_truncated.append(branch_name)
+    maps: dict[str, Mapping] = {}
+    enum_values = node.get("enumValues")
+    stain = enum_values.get("stainType") if isinstance(enum_values, Mapping) else None
+    if isinstance(stain, Mapping):
+        for kind in ("native", "extended"):
+            if isinstance(stain.get(kind), Mapping):
+                maps[kind] = stain[kind]
+    branch = node.get("fixedValue") if "fixedValue" in node else node.get("enumValues")
+    if isinstance(branch, Mapping):
+        for target in _STAIN_RULE_TARGETS:
+            rule = branch.get(target)
+            by_stain = rule.get("stainType") if isinstance(rule, Mapping) else None
+            if isinstance(by_stain, Mapping):
+                maps[target] = by_stain
+    stain_digest: dict = {}
+    truncated: list[str] = []
+    for name, entries in maps.items():
+        printed, cut = _rule_map(entries, _rule_leaf)
+        if cut:
+            truncated.append(name)
+        stain_digest[name] = printed
+    if truncated:
+        stain_digest["truncated"] = truncated
+    if stain_digest:
+        digest["stain"] = stain_digest
+    if rules_truncated:
+        digest["truncated"] = rules_truncated
+    return digest
+
+
+def _option_drops() -> dict[str, tuple[str, ...]]:
+    """`param name -> sentinel values the entity gate ignores`, from the real tables.
+
+    The gate does not ask "has this parameter >= 2 values" but "has it >= 2 values that
+    are not SENTINELS": `dryLevel` ships `("", "0", "11")` as `DRY_LEVEL_SENTINELS`, so a
+    parameter offering only those creates no entity. `_program_option_matrix` calling
+    `is_settable_option(param)` with no `drop` therefore reported such a parameter as
+    `settable` while no control existed for it -- breaking the one property that section
+    promises, that its verdict is the entity gate's verdict (PR #103 review, coderabbitai).
+
+    Read off the description tables rather than re-declaring the sentinel tuple here, so
+    there is nothing to keep in sync: a description that gains a `drop` is honoured with no
+    change to this module. `getattr` because only the select descriptions carry the field
+    today.
+
+    Guarded per import exactly as `_mapped_sets` is, and degrading the same way: a platform
+    module that will not import costs its own drops, which can only make the section
+    LOOSER (a sentinel-only parameter reads as settable) and never invent a restriction.
+
+    Drops are unioned when two descriptions name the same parameter -- the WM and TD
+    `dryLevel` rows do. Today they carry the identical tuple, so the union is exact; if
+    they ever diverge it would make this section stricter than the looser of the two, which
+    is the safe direction for a report a maintainer reads as "no control here".
+    """
+    drops: dict[str, tuple[str, ...]] = {}
+    tables: list = []
+    for module, names in (
+        ("select", ("_PROGRAM_OPTION_SELECTS",)),
+        ("switch", ("_PROGRAM_OPTION_SWITCHES",)),
+        ("number", ("_PROGRAM_OPTION_NUMBERS",)),
+    ):
+        try:
+            imported = importlib.import_module(f".{module}", __package__)
+            tables.extend(getattr(imported, name, ()) for name in names)
+        except Exception:  # noqa: BLE001 - a dump must degrade, never raise
+            continue
+    for table in tables:
+        for desc in table:
+            drop = tuple(getattr(desc, "drop", ()) or ())
+            if not drop:
+                continue
+            param = str(getattr(desc, "param", "") or "")
+            if not param:
+                continue
+            merged = dict.fromkeys(drops.get(param, ()))
+            merged.update(dict.fromkeys(drop))
+            drops[param] = tuple(merged)
+    return drops
+
+
+def _program_option_matrix(appliance) -> dict:
+    """Which options each PROGRAM of ``startProgram`` really supports (issue #98).
+
+    ``_command_schema`` above prints the ACTIVE category only -- ONE program out of the
+    ~90 a washer carries -- so no dump could answer "does the delicate cycle offer a
+    prewash", which is the whole question of #98. The per-program schema is already in
+    memory: ``HonCommand.categories`` holds one command object per program, each with its
+    own ``parameters``, and this is the only section that reads it. It is also what the
+    hOn app rebuilds its own option set from (``normalize`` @decomp.txt:1773682, see
+    apk/analysis/issue98-99-program-options-and-wd-dry.md).
+
+    Emitted as a DELTA against the union of parameter names rather than as ~90 full
+    parameter schemas. The actionable datum is presence and settability, and a full dump
+    of every category would add megabytes to a file a maintainer reads by eye:
+
+      ``absent``   -- in the union, not in THIS program: the option does not exist for it
+      ``fixed``    -- present but pinned (fixed, or a single reachable value): the program
+                      dictates it, and the map's value is what it dictates
+      ``settable`` -- present with >= 2 reachable values: a real choice for this program,
+                      and the map's value is the DEFAULT this program starts it at
+
+    ``settable`` carries its value for the same reason ``fixed`` does, and the reason is
+    the second half of #98 rather than symmetry for its own sake: the reporter's actual
+    request is that picking a program should preset the options that program calls for, and
+    the official app does exactly that -- on a program change it displays
+    ``fixedValue ?? defaultValue`` of the selected category (``setValue``
+    @decomp.txt:1778757, analysed in apk/analysis/issue98-99-program-options-and-wd-dry.md
+    section 8). A section that printed the pinned values but not the settable defaults could show
+    that an option is available and never what the program would set it to, which is the
+    half the feature is about.
+
+    Both maps carry ``HonParameter.schema_value`` -- the schema node -- and NOT the live
+    ``value``, which is mutable state an earlier cycle may have moved (see the comment at
+    the read below). A ``null`` means the schema prescribes nothing for that parameter in
+    that program.
+
+    Settability is decided by ``program_options.is_settable_option``, the SAME predicate
+    the entity gate uses AND with the same sentinel tuples (``_option_drops``), so a reader
+    comparing this section against the entities cannot be misled by two different
+    definitions of "settable". Passing the predicate without the sentinels was enough to
+    break that: a sentinel-only ``dryLevel`` read as settable while no control for it
+    existed (PR #103 review).
+
+    Favourites and the ``{"_": self}`` placeholder are dropped by
+    ``ref_programs.program_categories``: a favourite is keyed by text the USER typed, and
+    keeping that out of a file destined for a public issue tracker is that function's own
+    load-bearing rule. The consequence is stated in ``categories_total`` vs the length of
+    ``per_program``, so a reader can see that some categories were withheld rather than
+    guess the appliance has fewer programs than it does.
+
+    Empty ``{}`` for an appliance whose ``startProgram`` carries no categories (every
+    non-program type), which keeps the section absent instead of emitting a shape a
+    reader would try to interpret.
+    """
+    # Imported HERE, not at module scope: `program_options` pulls in `base_entity` and
+    # with it the whole Home Assistant entity stack, and a diagnostics dump has no reason
+    # to depend on it just to reuse one pure predicate. Same reason (and the same shape) as
+    # `ref_programs`' own function-local import of `program_code_for_fixed_value`.
+    #
+    # GUARDED for the reason `_mapped_sets` guards each of its seven: an unimportable
+    # platform module must cost its own section and never the dump. Degrading to silence
+    # rather than to a section built on a second, local definition of "settable" is the
+    # same trade this module makes elsewhere -- silence is unhelpful, a figure the reader
+    # cannot line up against the entity gate is wrong.
+    try:
+        from .program_options import STARTPROGRAM_COMMAND, is_settable_option
+    except Exception:  # pragma: no cover - defensive, mirrors _mapped_sets
+        _LOGGER.debug("Diagnostics: program_options unavailable, program_options section skipped")
+        return {}
+
+    commands = getattr(appliance, "commands", None)
+    command = commands.get(STARTPROGRAM_COMMAND) if isinstance(commands, Mapping) else None
+    if command is None:
+        return {}
+    categories = program_categories(appliance)
+    if not categories:
+        return {}
+    # The union of parameter NAMES over the CATALOGUE categories. Deliberately not
+    # `command.setting_keys`, which is the same union taken over ALL categories including
+    # the favourites: a favourite carries the engine's own `favourite` marker parameter,
+    # so its name would enter the union and then be reported as `absent` from every real
+    # program -- a row about our own bookkeeping, in a section about the appliance.
+    # `available_settings` is the wrong tool for a different reason: it measures each range
+    # by its `.values` (min..max enumeration) just to pick the richest variant, and only
+    # names are needed here.
+    # `program` is dropped: it is the SELECTOR (the categories are keyed by its very
+    # values), it is a parameter of every category, and it would report as settable in
+    # every single row -- noise in a section named for the options. The other member of
+    # `PROGRAM_PARAM_NAMES`, `prCode`, is deliberately KEPT: on a washer it is a per-program
+    # fixed identity, and it is the field a reader matches `programName` in a log against.
+    union = sorted(
+        {
+            str(name)
+            for category in categories.values()
+            for name in (getattr(category, "parameters", None) or {})
+            if str(name) != "program"
+        }
+    )
+    if not union:
+        return {}
+    # The sentinel tuples the entity gate ignores, so `settable` here means what it means
+    # there (see `_option_drops`).
+    drops = _option_drops()
+    ordered = sorted(categories.items())
+    truncated = len(ordered) > _PROGRAM_MATRIX_MAX_PROGRAMS
+    per_program: dict[str, dict] = {}
+    for code, category in ordered[:_PROGRAM_MATRIX_MAX_PROGRAMS]:
+        params = getattr(category, "parameters", None)
+        params = params if isinstance(params, dict) else {}
+        absent: list[str] = []
+        # `str | None`: a null says the schema prescribes nothing for that parameter (see
+        # the read below), so the value type is genuinely optional and saying so keeps the
+        # annotation honest against the JSON this emits.
+        fixed: dict[str, str | None] = {}
+        settable: dict[str, str | None] = {}
+        for name in union:
+            param = params.get(name)
+            if param is None:
+                absent.append(name)
+                continue
+            # The SCHEMA node, not the live value. `value` is mutable state -- the Start
+            # path writes the user's buffered options into the selected category and never
+            # undoes them on success, the command history seeds the last-started category,
+            # and a favourite category is loaded from what the user saved -- so a dump taken
+            # after a cycle would report a user's own past choice as the program's
+            # prescription. `schema_value` is the untouched node the app itself reads.
+            #
+            # `null` when the schema prescribes nothing, and NOT the engine's `value`. The
+            # subclasses fabricate a "0" to keep reads non-None, and for a descriptor-only
+            # node -- one that lists `enumValues` purely so a client can render a control --
+            # that "0" is not even among its own values and is deliberately never
+            # transmitted (`HonCommand.ancillary_parameters` filters the ancillary group on
+            # `declares_value`). Printing it would assert a starting value the program never
+            # stated, which is the one thing this section may not do; `null` says "this
+            # program prescribes nothing here", which is the truth.
+            # `_bounded_text`, never a bare slice: it MASKS and only then cuts, which is the
+            # order that keeps a MAC straddling the cap from arriving as a readable
+            # three-and-a-half-octet fragment (measured on a 64-char cap: `...3c:71:bf:`
+            # cut-first vs `...***` mask-first). That helper exists precisely so a new
+            # bounded cloud string does not have to rediscover this, and reviewing it is
+            # meant to be a matter of checking the call site uses it at all -- this one did
+            # not (PR #104 review, coderabbitai).
+            declared = getattr(param, "schema_value", None)
+            value = (
+                None
+                if declared is None
+                else _bounded_text(declared, _PROGRAM_MATRIX_VALUE_MAX_CHARS)
+            )
+            if is_settable_option(param, drops.get(name, ())):
+                settable[name] = value
+            else:
+                fixed[name] = value
+        # Which parameters this program's RULES can write. The prescription above is the
+        # schema node and nothing moves it; a rule does, when the options are applied at
+        # Start, so a reader comparing this section against what the machine actually
+        # started needs to know which rows the cascade can overrule. The rule BODY is not
+        # printable here -- it is a nested dict, and `schema_value` answers `null` for it,
+        # which is exactly what an empty node answers too, so the two are indistinguishable
+        # from the value alone. The targets are the part that is both small and decisive.
+        #
+        # Reachable, not hypothetical: on the HW80 and HD100 dumped on 2026-09-11
+        # (`apk/dump/roberto_2026-09-11/`) `programRules` sits in `union_params` of both,
+        # on 8 washer programs -- the Ariel and Dash partner cycles -- and on the dryer's
+        # `hqd_i_refresh`. `getattr` because the command doubles in the tests, and any
+        # engine older than the property, have none.
+        rule_targets = sorted(getattr(category, "rule_targets", None) or ())
+        rules = _program_rules_digest(params.get("programRules"))
+        row: dict = {}
+        if settable:
+            row["settable"] = settable
+        if fixed:
+            row["fixed"] = fixed
+        if absent:
+            row["absent"] = absent
+        if rule_targets:
+            row["rule_targets"] = rule_targets
+        if rules:
+            row["rules"] = rules
+        per_program[str(code)] = row
+    return {
+        "command": STARTPROGRAM_COMMAND,
+        "categories_total": len(getattr(command, "categories", {}) or {}),
+        "union_params": union,
+        "per_program": per_program,
+        # Emitted only when true, and a SIBLING of the map rather than a key inside it, for
+        # the reason `attributes_last_update_truncated` is: every key of `per_program` is a
+        # cloud-chosen program code, so a reserved `truncated` entry could not be told apart
+        # from a program actually named that.
+        **({"per_program_truncated": True} if truncated else {}),
+    }
+
+
+# Bound on the leftover-slot map. The largest slot vocabulary the app knows is
+# `opt1..opt11` and the largest real map measured is eight rows, so 32 cannot bite any
+# appliance seen so far and exists only to stop a malformed `options` from pasting a
+# catalogue into the dump. Unlike the character bounds elsewhere this one DOES announce
+# itself: dropping rows from a map whose whole point is "these are the slots nothing here
+# accounts for" would turn a partial answer into a complete-looking wrong one.
+_OPTION_SLOT_MAX_UNRESOLVED = 32
+
+
+def _slot_index(rows: Mapping) -> tuple:
+    """Index one printed option map for lookup in BOTH directions.
+
+    Both directions, because a parameter of `startProgram` can be spelled either way and
+    the app itself mixes them inside a single payload: @decomp.txt:1843556 is a captured
+    dryer `startProgram` carrying `anticrease`, `dryingManager` and `hybrid` under their
+    long names and `opt5`..`opt9` as bare slots, in one object. A lookup that only asked
+    "is this long name a VALUE of the map" would answer nothing at all for the half of a
+    schema that is already slot-spelled.
+
+    Returns `(by_slot, by_name, ambiguous)`. `by_slot` is keyed by both the raw spelling
+    and its stripped form, raw winning a collision, and what the caller PRINTS is always
+    the raw one. That is not tidiness: the cloud sends `"opt1 "` with a trailing space, so
+    a schema parameter honestly named `opt1` would miss its own row under an exact-match
+    index, while stripping what we print would erase the single most diagnostic detail in
+    the block.
+
+    `ambiguous` collects names that two different slots claim. Such a name is REMOVED from
+    `by_name` rather than resolved: the rows arrive in a deterministic order, so a winner
+    would be perfectly stable -- and a stable winner is exactly what makes a wrong answer
+    survive review. The caller reports the conflict and prints no slot.
+    """
+    by_slot: dict = {}
+    by_name: dict = {}
+    ambiguous: dict = {}
+    pairs = [
+        (slot, name)
+        for slot, name in rows.items()
+        if isinstance(slot, str) and isinstance(name, str)
+    ]
+    # TWO passes, and the order between them is the whole point. Registering both
+    # spellings of a row together lets the STRIPPED form of one row occupy the exact key
+    # of another: given `{"opt1 ": "anticrease", "opt1": "other"}` the padded row files
+    # itself under `opt1` first, `setdefault` then refuses the row that is really named
+    # that, and a schema parameter spelled `opt1` resolves to the other row's alias --
+    # a confident wrong slot in the one section whose contract is to print `null`
+    # instead. Raw spellings are claimed first and outright, stripped ones only fill
+    # what nobody claimed, which is the "raw wins a collision" the docstring promises
+    # (PR #107 review, greptile-apps and coderabbitai, same line independently).
+    for slot, name in pairs:
+        by_slot[slot] = (slot, name)
+    for slot, name in pairs:
+        by_slot.setdefault(slot.strip(), (slot, name))
+    for slot, name in pairs:
+        if name in ambiguous:
+            ambiguous[name].append(slot)
+            continue
+        if name in by_name and by_name[name][0] != slot:
+            ambiguous[name] = [by_name.pop(name)[0], slot]
+            continue
+        by_name[name] = (slot, name)
+    return by_slot, by_name, {name: sorted(slots) for name, slots in ambiguous.items()}
+
+
+def _option_slots(
+    program_options: Mapping, appliance_options: Mapping, opt_compatibility: Mapping
+) -> dict:
+    """Join the option NAMES of `startProgram` to the cloud's slot vocabulary (#106).
+
+    The only section of this dump that INTERPRETS instead of reporting, and it is worth
+    being explicit about why that is allowed. It is a pure join over three sections this
+    same document already prints verbatim -- it is handed their finished blocks and reads
+    the appliance for nothing -- so it adds no fact, only the correspondence, and any row
+    a reader distrusts can be rebuilt by hand from `program_options`,
+    `appliance_options` and `opt_compatibility` a few pages up. That checkability is the
+    property that makes an interpretation safe to ship, and it is also why the inputs are
+    the built sections rather than a second read of the appliance: two reads are two
+    chances for one document to contradict itself.
+
+    The question it answers is the one that blocked #106. A maintainer holding a dump can
+    see that the matrix forbids `opt5` together with `opt8` and has no way to learn which
+    two controls that sentence is about.
+
+    WHAT THE REAL DATA SHOWED, and why the section is shaped the way it is rather than as
+    one row per option parameter. On the dryer under apk/dump/roberto_2026-09-11/ --
+    the only appliance in this repository that really uses legacy slots -- the schema
+    declares 40 option names, the cloud map carries five slots, and exactly ONE of them
+    (`photoPlasmaStatus`) names something that schema has. The per-parameter form would
+    have printed 39 rows of `{"slot": null, "source": null}` around the single row that
+    says anything. So rows are emitted only where something is actually known, with
+    `params_considered` stating the denominator the way `categories_total` states what
+    `per_program` was drawn from -- and the four slots that matched NOTHING become
+    `unresolved_slots`, which on that appliance is the larger and more interesting half of
+    the finding: the cloud's slot vocabulary and the command schema are largely disjoint,
+    and no amount of per-row nulls would have made that visible.
+
+    NO STATIC FALLBACK TABLE, and that is a deliberate deletion rather than an omission.
+    The decompiled app does carry slot tables, and they are better than the brief for this
+    work assumed -- they are keyed by appliance TYPE with per-type overrides, and where
+    they overlap real hardware they are right (`anticrease` is `opt3` generically and
+    `opt1` for dryers, @decomp.txt:975010 and 975018; the real dryer answers `opt1`). They
+    were still dropped, for two measured reasons. First, yield: run against both real
+    appliances in this repository they contribute ZERO rows, because none of their names
+    appears in either schema. Second, and decisively, they CONTRADICT each other on the
+    dishwasher, which is the appliance issue #106 was opened about: `hygiene` is `opt7` in
+    both command-parameter enums (@decomp.txt:978496, 1010138) and `opt2` in the
+    `buildParameter` catalogue under an explicitly dishwasher-labelled entry
+    (@decomp.txt:975325), and `intensive` is `opt8` in one enum and mapped to itself in
+    the other (@decomp.txt:1010141 against 978508). A row sourced from a table like that
+    would print a confident wrong slot into a file that gets attached to a public issue,
+    where it is believed. `null` reads as "we do not know", which is the truth.
+
+    IN_MATRIX is a membership test against the decoded vocabulary, by NAME and by SLOT,
+    because the real matrix uses both: the one captured dishwasher writes its constraints
+    over `opt2 opt3 opt4 opt5 opt7 opt8 tabStatus` -- six slots and one honest parameter
+    name. The key is ABSENT from every row when there is no matrix, and that distinction
+    is the point: a column of `false` on an appliance that shipped no matrix reads as "the
+    matrix does not apply here" when the truth is "there is no matrix".
+
+    `matrix_matched` and `matrix_only` are the pair that makes an unusable matrix visible.
+    A matrix whose vocabulary touches nothing this appliance declares is a real outcome,
+    and it is reported as a COUNT plus the unaccounted names rather than as a verdict,
+    because the count is arithmetic and a verdict is a claim -- and because one-out-of-
+    forty is a different fact from zero, which a boolean would flatten together.
+
+    Empty `{}` when `program_options` is absent, which is every appliance with no
+    programme categories at all. That answers the question of which types get this
+    section without needing a type list: it appears exactly where there are programme
+    options to reconcile.
+    """
+    names = program_options.get("union_params") if isinstance(program_options, Mapping) else None
+    if not isinstance(names, list) or not names:
+        return {}
+
+    # Consulted in this order, and the order is a confidence ranking rather than an
+    # accident: `read` is the map this integration actually transmits, so a row sourced
+    # from it explains our own behaviour, while the echo describes a command that may have
+    # come from the phone. A row names the source that produced it either way, so a reader
+    # who disagrees with the ranking can still see which map answered.
+    sources = []
+    if isinstance(appliance_options, Mapping):
+        for token, key in (("options_read", "read"), ("options_last_command", "last_command")):
+            entry = appliance_options.get(key)
+            rows = entry.get("rows") if isinstance(entry, Mapping) else None
+            if isinstance(rows, Mapping) and rows:
+                sources.append((token, _slot_index(rows)))
+
+    vocabulary = (
+        opt_compatibility.get("vocabulary")
+        if isinstance(opt_compatibility, Mapping)
+        else None
+    )
+    vocabulary = frozenset(vocabulary) if isinstance(vocabulary, list) else None
+
+    known = {str(name) for name in names}
+    params: dict = {}
+    ambiguous: dict = {}
+    matched = 0
+    accounted = set()
+    for token, (_by_slot, _by_name, clash) in sources:
+        if clash:
+            ambiguous[token] = clash
+    for name in sorted(known):
+        row = None
+        for token, (by_slot, by_name, clash) in sources:
+            # `by_slot` FIRST: a parameter literally named `opt5` IS its own slot, and
+            # reading the map's value then gives the reader the long name it stands for.
+            hit = by_slot.get(name) or by_name.get(name)
+            if hit is not None:
+                slot, alias = hit
+                row = {"slot": slot, "source": token}
+                # Only when it says something the row key does not. On an identity-mapped
+                # appliance an `alias` repeating the key would be a line of noise on every
+                # single row.
+                if alias != name:
+                    row["alias"] = alias
+                break
+            if name in clash:
+                # The source is named and the slot is not: "this map talks about this
+                # option and contradicts itself", which `ambiguous_slots` spells out.
+                row = {"slot": None, "source": token}
+                break
+        if row is None:
+            row = {"slot": None, "source": None}
+        if vocabulary is not None:
+            slot = row["slot"]
+            hit = name in vocabulary or (
+                slot is not None
+                and (slot in vocabulary or slot.strip() in vocabulary)
+            )
+            row["in_matrix"] = bool(hit)
+            if hit:
+                matched += 1
+                accounted.add(name)
+                if slot is not None:
+                    accounted.update({slot, slot.strip()})
+        # Nothing known from any source and unmentioned by the matrix: the row would
+        # assert only that this section has no information, which `params_considered`
+        # already says once for all of them.
+        if row["slot"] is None and row["source"] is None and not row.get("in_matrix"):
+            continue
+        params[name] = row
+
+    # The slots whose NAMES nothing in this schema declares. On the one real slotted
+    # appliance this is four rows out of five, and dropping them would leave the dump
+    # saying "one option has a slot" while hiding that the two vocabularies barely
+    # overlap -- a bigger finding about #106 than any single row above.
+    unresolved: dict = {}
+    unresolved_truncated = False
+    for token, (_by_slot, by_name, _clash) in sources:
+        extra = {
+            slot: alias
+            for slot, alias in sorted(by_name.values())
+            if alias not in known and slot not in known and slot.strip() not in known
+        }
+        if not extra:
+            continue
+        if len(extra) > _OPTION_SLOT_MAX_UNRESOLVED:
+            unresolved_truncated = True
+            extra = dict(sorted(extra.items())[:_OPTION_SLOT_MAX_UNRESOLVED])
+        unresolved[token] = extra
+
+    return {
+        "command": program_options.get("command"),
+        # The denominator, stated because the map above is a FILTERED view of it -- the
+        # same contract `categories_total` holds against `per_program`.
+        "params_considered": len(known),
+        "params": params,
+        **({"unresolved_slots": unresolved} if unresolved else {}),
+        # A SIBLING of the map, not a key inside it: every key of `unresolved_slots[token]`
+        # is a cloud-CHOSEN slot, so a reserved `truncated` entry could not be told apart
+        # from a cloud that published a slot called `truncated`.
+        **({"unresolved_slots_truncated": True} if unresolved_truncated else {}),
+        **({"ambiguous_slots": ambiguous} if ambiguous else {}),
+        **(
+            {
+                "matrix_matched": matched,
+                # What the matrix talks about that this appliance accounts for nowhere.
+                # An empty list means the decoded matrix is fully interpretable here; a
+                # list as long as the vocabulary means the matrix, as sent, cannot be
+                # applied to this appliance at all -- which is a finding and not an error.
+                "matrix_only": sorted(vocabulary - accounted),
+            }
+            if vocabulary is not None
+            else {}
+        ),
+    }
 
 
 def _read_chain(key) -> list[str]:
@@ -1143,7 +2806,7 @@ def _mapped_sets(
             sources[f"select.{desc.key}"] = _source_row(
                 read=_read_chain(desc.attr), write=[desc.param]
             )
-    if app_type in APPLIANCE_WASH_GROUP:
+    if app_type in APPLIANCE_PROGRAM_GROUP:
         mapped_params.update(PROGRAM_PARAM_NAMES)
     if app_type in (APPLIANCE_REF, APPLIANCE_FR, APPLIANCE_FRE) and HonRefProgramSelect:
         # The fridge program select is a fixed-key entity, so the registry walk cannot
@@ -1188,6 +2851,11 @@ def _mapped_sets(
                     for key in _read_chain(f"remainingTime{unit}Z{zone}")
                 ]
             )
+    if app_type == APPLIANCE_HW:
+        # The state sensor is a custom class with no description row, so the walk
+        # above cannot see the eco windows, the scheme and the day mask it reads.
+        mapped_attrs |= set(HPWH_STATE_ATTRS) | {"boostStatus"}
+        mapped_params |= {"onOffStatus", "tempSel", "boostStatus", "machMode"}
     if app_type == APPLIANCE_HO:
         # Same shape as the AP block below, same reason. The hood's five parameters
         # are each read as state AND written as a command field, but only two of the
@@ -1618,6 +3286,16 @@ def _bounded_text(value, limit: int) -> str | None:
     not a privacy one. A caller is still responsible for the argument that its
     field is either a closed vocabulary or emitted under a name `_TO_REDACT`
     already knows.
+
+    What this helper must NOT be pointed at is a cloud value that is an
+    ENVELOPE rather than a datum: base64, or a JSON document shipped inside a
+    string. Bounding one yields a value that still looks valid and decodes to
+    something else, or to nothing, and no `truncated` flag can repair that
+    because the reader's next step is a decode rather than a read.
+    `model_attributes` is where those live -- `optCompatibility`,
+    `remainingTime*`, `suggestedLoad*` -- and that map is deliberately
+    unbounded; see the contract stated in `_model_attributes` and the guard in
+    `OptCompatibilityVerbatimTest`.
 
     Returns None for anything `_scalar_text` refuses too: a character bound
     only means something for a scalar.
@@ -2222,6 +3900,110 @@ def _attribute_values(attributes: Mapping) -> Mapping:
         return attributes
 
 
+# The layers `hon_client._get_attributes` merges, in the order it applies them: each
+# one `update()`s over the previous, so the LAST layer holding a key is the one whose
+# value the flat `attributes` map carries. Pinned against the real merge by
+# `AttributeOverridesDriftGuardTest`, which is the only thing keeping this replay
+# honest -- the merge itself records nothing.
+_MERGE_LAYERS = ("statistics", "context", "shadow", "settings")
+
+
+def _merge_layer_keys(
+    appliance, statistics: Mapping, settings, attributes: Mapping
+) -> dict:
+    """The key set of each merge layer, rebuilt the way `_get_attributes` reads it.
+
+    `statistics` and `settings` come from the coordinator entry, which copied them in
+    the same `_build_appliance_entry` call that built the merged map, so they are the
+    exact inputs of that merge. `context` (the top level of `appliance.attributes`)
+    and `shadow` (its `parameters` sub-map) have no such copy and are read off the
+    live appliance at dump time, which can be later than the snapshot `attributes`
+    was built from.
+
+    The shadow layer is therefore checked against that snapshot by IDENTITY: a
+    shadow key counts only when the snapshot holds the very object the live shadow
+    holds. The engine updates a known parameter's HonAttribute in place and never
+    replaces it, and the shadow is applied after statistics and context, so a key
+    the shadow already had at snapshot time points at that object; a key the
+    realtime push added AFTER the snapshot does not, and without this check it
+    would be reported as the winner over a statistics value the printed map still
+    shows. The only layer applied later is `settings`, whose keys are dotted
+    (`command.param`) and do not collide with a bare shadow name in practice; a
+    key both carry falls back to the live read (see the comment at the check).
+    The context layer gets no such check -- its values are primitives, where
+    identity proves nothing -- and keeps the live read; its keys are the payload
+    envelope and do not come and go between polls the way a newly reported
+    parameter does.
+
+    Every read is guarded on its own, because a layer that cannot be read must cost
+    that layer and never the dump: this runs inside `_appliance_block`, which has no
+    try/except around it at either entry point.
+    """
+    layers = {name: set() for name in _MERGE_LAYERS}
+    layers["statistics"] = {k for k in statistics if isinstance(k, str)}
+    if isinstance(settings, Mapping):
+        layers["settings"] = {k for k in settings if isinstance(k, str)}
+    try:
+        raw = getattr(appliance, "attributes", None)
+        if isinstance(raw, Mapping):
+            layers["context"] = {k for k in raw if isinstance(k, str)}
+            params = raw.get("parameters")
+        else:
+            # `_get_attributes`' second branch: an object exposing `.parameters`
+            # contributes the shadow layer and no context layer at all.
+            params = getattr(raw, "parameters", None)
+        if isinstance(params, Mapping):
+            # The module sentinel, not `.get(name)`: a snapshot value of None must
+            # not read as the same object as a shadow value of None it never held.
+            # A key `settings` also carries is taken on the live read: settings won
+            # it, so the snapshot holds the settings object and cannot vouch either
+            # way for the shadow underneath.
+            layers["shadow"] = {
+                k
+                for k, value in params.items()
+                if isinstance(k, str)
+                and (
+                    k in layers["settings"]
+                    or attributes.get(k, _NO_LAST_UPDATE) is value
+                )
+            }
+    except Exception:  # noqa: BLE001 - a dump must degrade, never raise
+        _LOGGER.debug("Diagnostics debug: merge layers unreadable", exc_info=True)
+    return layers
+
+
+def _attribute_overrides(
+    appliance, statistics: Mapping, settings, attributes: Mapping
+) -> dict:
+    """Every attribute key more than one merge layer carries, with those layers.
+
+    The flat `attributes` map is the RESULT of a merge that records nothing: when the
+    statistics endpoint and the device shadow both publish a key, the shadow's value
+    is printed and the statistics value is gone, with no trace that there were two.
+    Issue #73 is the worked example: an AC `totalElectricityUsed` far above the
+    physical ceiling, and no dump could say whether `/commands/v1/statistics` carried
+    a different figure for it that the shadow had overwritten.
+
+    Each value lists the layers holding the key in merge order, so the last name is
+    the one whose value `attributes` shows. A key held by ONE layer is not listed:
+    its origin is already legible from the dump -- in `statistics`, in
+    `attributes_last_update`, dotted for `settings`, and the top-level context
+    otherwise -- and listing all of them would print one row per attribute (207 on a
+    live washer) to say nothing new.
+
+    No cap, for the reason `attributes` has none: every key here is also a key of
+    that map, so this section can never be the larger of the two.
+    """
+    layers = _merge_layer_keys(appliance, statistics, settings, attributes)
+    keys = set().union(*layers.values())
+    overrides = {}
+    for key in sorted(keys):
+        holders = [name for name in _MERGE_LAYERS if key in layers[name]]
+        if len(holders) > 1:
+            overrides[key] = holders
+    return overrides
+
+
 def _drop_superseded_ref_program(mapped, app_type, appliance):
     """Un-map what `select.ref_program` reads when THIS appliance does not get it (#93).
 
@@ -2309,6 +4091,9 @@ def _appliance_block(
         attributes = _attribute_values(attributes)
     statistics = data.get("statistics")
     statistics = statistics if isinstance(statistics, Mapping) else {}
+    overrides = _attribute_overrides(
+        appliance, statistics, data.get("settings"), attributes
+    )
     # Normalised HERE and nowhere else. A caller may pass nothing, a naive
     # datetime, or something that is not a datetime at all; below this line
     # `now` is always an aware UTC instant, so every age is a subtraction that
@@ -2322,10 +4107,29 @@ def _appliance_block(
 
     commands = _command_schema(appliance)
     command_categories = _command_categories(appliance)
-    command_history = _command_history(appliance)
+    command_envelopes = _command_history(appliance)
     command_payload = getattr(appliance, "command_payload", None)
     command_payload = dict(command_payload) if isinstance(command_payload, Mapping) else {}
+    program_options_matrix = _program_option_matrix(appliance)
     model_attributes = _model_attributes(appliance)
+    # Read HERE, above `_redact`, which runs on the last line of this function, and from
+    # the SAME local the block prints below rather than from a second read of
+    # `appliance.model_attributes`. Two reads would disagree in the one case that matters:
+    # if anything ever starts bounding the values in `_model_attributes`, a section
+    # reading around it would keep emitting a pristine matrix while the base64 printed
+    # beside it was already damaged, and the dump would carry two irreconcilable accounts
+    # of one cloud string with nothing to say which was current.
+    opt_compatibility = _opt_compatibility(model_attributes)
+    # Below the `attributes` normalisation above, so the echo this reads is the same
+    # mapping the block prints.
+    appliance_options = _appliance_options(appliance, attributes)
+    command_history = _command_history_block(appliance)
+    # Built LAST of the four, and out of the other three rather than out of the appliance:
+    # it is a join, and handing it the finished sections is what makes it structurally
+    # incapable of disagreeing with them.
+    option_slots = _option_slots(
+        program_options_matrix, appliance_options, opt_compatibility
+    )
     # ONE walk of the per-type tables, ONE lazy-import decision, shared by both
     # consumers -- which is what the `_mapped_sets` docstring claims and what
     # makes `coverage.registries_unavailable` and `entities.sources` structurally
@@ -2382,6 +4186,31 @@ def _appliance_block(
         # what stops the next section from being dropped wherever its patch happened
         # to apply cleanly.
         "model_attributes": model_attributes,
+        # The two option-vocabulary sections sit here, between `model_attributes` and the
+        # reserved `zone_map` slot, because they are model-level catalogue data too -- one
+        # is `applianceModel.options`, the other decodes a row of the map directly above --
+        # and because they QUALIFY every option name printed further down. A reader who
+        # meets `opt7` in a command schema has to come back here to learn what it is, so it
+        # has to arrive first. They may not move above `model_attributes`: `freshness` is
+        # pinned to be immediately followed by it.
+        #
+        # Named `appliance_options` after the wire key (`applianceOptions`) and not
+        # `options`: the dump already carries an `options` under `entry` -- the config-entry
+        # toggles, an unrelated thing -- and a second one inside an appliance would make
+        # every grep and every jq filter over an issue attachment ambiguous.
+        "appliance_options": appliance_options,
+        # Directly under the base64 it decodes, which is the whole ergonomics of it: a
+        # reader who has just scrolled past 1180 opaque characters should find out what
+        # they say on the next line. Omitted for a model with no matrix -- every appliance
+        # dumped so far except the one dishwasher -- rather than emitting an empty shape.
+        **({"opt_compatibility": opt_compatibility} if opt_compatibility else {}),
+        # Directly above `command_history`, and read off the same `attributes` mapping
+        # printed two keys below: the verdict on the slot's instants, with the warning
+        # that the slot's body may be an older command.
+        "last_command_delivery": _last_command_delivery(attributes),
+        # Above `attributes`, whose `commandHistory` is the single-slot echo of the same
+        # data: the list says what was sent before the slot was overwritten or nulled.
+        "command_history": command_history,
         "attributes": dict(attributes),
         # BESIDE the values, never inside them. `attributes` above has one
         # contract -- a flat name -> value echo of what the device said -- and a
@@ -2401,18 +4230,43 @@ def _appliance_block(
         # true and immediately after the map, so it still reads as part of it.
         "attributes_last_update": stamps,
         **({"attributes_last_update_truncated": True} if stamps_truncated else {}),
+        # The two sections that say where the values in `attributes` came from, after
+        # the map and its instants so the adjacency pinned above stays intact.
+        # `statistics` is the payload of `/commands/v1/statistics` merged with
+        # `/commands/v1/maintenance-cycle`, verbatim: the flat map above is built over
+        # it, so any key the device shadow also publishes shows the shadow's value
+        # there and survives only here. `attributes_overridden` names those keys,
+        # and is always present -- `{}` is the finding "no key had two sources".
+        "statistics": dict(statistics),
+        "attributes_overridden": overrides,
+        # Just before `commands`, whose active category it explains.
+        "history_recovery": _history_recovery(appliance),
         "commands": commands,
         # Only present when a command hides categories behind the active one; see
         # _command_categories for why that gap matters.
         "command_categories": command_categories,
         # What was actually SENT to this appliance, app envelopes included. The other two
         # sections say what the schema currently offers; this one says what the appliance
-        # has been observed to accept.
-        "command_history": command_history,
+        # has been observed to accept. Trimmed per operation, beside upstream's verbatim
+        # `command_history` list.
+        "command_envelopes": command_envelopes,
         # Every top-level key the commands endpoint returned and what became of it, so a
         # command the appliance advertises but this integration fails to parse cannot
         # stay invisible.
         "command_payload": command_payload,
+        # Directly after `commands`, which prints the ACTIVE program only: this is
+        # the same schema read per PROGRAM, and reading the two together is what
+        # tells a per-model gap apart from a per-program one. Omitted entirely for
+        # an appliance whose startProgram carries no categories, rather than
+        # emitting an empty shape a reader would try to interpret.
+        **({"program_options": program_options_matrix} if program_options_matrix else {}),
+        # Immediately after `program_options`, because it is the SAME list of option names
+        # read a second way: that section says what each programme does with an option,
+        # this one says what the cloud calls it on the wire and whether the compatibility
+        # matrix is talking about it. Read apart they are two curiosities; read together
+        # they are the answer to issue #106. It is built FROM that section, so it cannot
+        # appear without it.
+        **({"option_slots": option_slots} if option_slots else {}),
         "coverage": coverage,
         # Next to coverage on purpose: one says what the code could map for this
         # type, the other what Home Assistant actually holds. Reading them together
@@ -2420,7 +4274,10 @@ def _appliance_block(
         "entities": entity_section,
         "future_capabilities": future,
     }
-    return _redact(block)
+    # Favourites LAST, over the finished and already redacted block: their names are
+    # free text the user typed, and they surface in more places than any one section
+    # can see (see `_mask_favourites`).
+    return _mask_favourites(_redact(block), _favourite_placeholders(appliance))
 
 
 # The bound on the ONE cloud-controlled string this section prints. The vocabulary
@@ -2668,7 +4525,8 @@ def _parse_cloud_moment(value) -> datetime | None:
     diagnostics.py keeps a tiny top-level import surface so it cannot be caught in
     an import cycle, and this parser is only ever needed while a dump is being
     built. It costs one `sys.modules` lookup per call after the first, and it is
-    called at most twice per appliance.
+    called a bounded number of times per appliance: the `lastConnEvent` instants,
+    and up to two per `/history` entry.
     """
     try:
         from .client.helpers import parse_cloud_timestamp
@@ -2892,8 +4750,16 @@ def _entity_inventory(
     status = "ok" if callable(state_get) else "registry_only"
     # Seeded for EVERY appliance, before a single row is read: an appliance with no
     # rows must render as "nothing was created", never as "nothing was looked at".
+    # `states` is seeded only where there is a state machine to read: without one it
+    # is absent, like `not_created`, rather than an empty map claiming that nothing
+    # was being published.
     per_appliance: dict = {
-        appliance_id: {"status": status, "by_domain": {}} for appliance_id in ids
+        appliance_id: (
+            {"status": status, "by_domain": {}, "states": {}}
+            if status == "ok"
+            else {"status": status, "by_domain": {}}
+        )
+        for appliance_id in ids
     }
     account: dict = {}
     account_not_created: dict = {}
@@ -2974,6 +4840,13 @@ def _entity_inventory(
             continue
         if _is_restored(state_get, entity_id):
             section.setdefault("not_created", []).append(tagged)
+            continue
+        # Only a live entity publishes anything: a disabled row has no state by
+        # construction and a restored one is a placeholder, and both are already
+        # named in their own lists above.
+        published = _published_state(state_get, entity_id)
+        if published is not None:
+            section["states"][tagged] = published
 
     totals: dict = {}
     for section in per_appliance.values():
@@ -2984,6 +4857,8 @@ def _entity_inventory(
         for field in ("disabled", "hidden", "not_created"):
             if field in section and isinstance(section[field], list):
                 section[field] = sorted(section[field])
+        if "states" in section:
+            section["states"] = dict(sorted(section["states"].items()))
 
     platforms = {
         "status": status,
@@ -3022,6 +4897,56 @@ def _is_restored(state_get, entity_id: str) -> bool:
     if isinstance(attributes, Mapping):
         return bool(attributes.get("restored"))
     return False
+
+
+def _published_state(state_get, entity_id: str) -> dict | None:
+    """What Home Assistant is publishing for one entity, or None when unreadable.
+
+    The raw value in `attributes` and the state an entity publishes are two
+    different things whenever the entity converts, scales or maps, and until this
+    section a dump carried only the first. A scale correction on a counter (issue
+    #73) is exactly the change that can only be verified in the field by reading the
+    two side by side.
+
+    The key set is fixed -- `state` plus `_ENTITY_STATE_ATTRS`, null where the
+    entity declares none -- so two downloads of the same issue diff key by key.
+
+    THE PRIVACY ARGUMENT. Every state this integration publishes is computed from
+    data the same block already prints, or from public text:
+      * the appliance's attributes and settings (`attributes`);
+      * the command schema -- the program select offers the program parameter's
+        values and reports the one that matches, so its state is a member of that
+        enum in `commands`;
+      * the hOn translation catalogue, which turns a program slug into a label and
+        is the same public text for every user.
+    Free text the USER typed reaches a state only as a favourite's name, and
+    `_mask_favourites` replaces those across the whole block, states included. The
+    one state that is none of the above is a button's -- the instant it was last
+    pressed, i.e. behaviour of the person -- and it is withheld
+    (`_ENTITY_STATE_WITHHELD_DOMAINS`). What is published goes through
+    `_bounded_text`, which masks a MAC before it cuts, and then through `_redact`
+    with the rest of the block. The three attributes are code-authored constants
+    (units, device and state classes). Nothing else of the state object is read.
+    """
+    try:
+        state = state_get(entity_id)
+    except Exception:  # noqa: BLE001 - a dump must degrade, never raise
+        return None
+    if state is None:
+        return None
+    attributes = getattr(state, "attributes", None)
+    attributes = attributes if isinstance(attributes, Mapping) else {}
+    withheld = entity_id.split(".", 1)[0] in _ENTITY_STATE_WITHHELD_DOMAINS
+    published = {
+        "state": None
+        if withheld
+        else _bounded_text(getattr(state, "state", None), _ENTITY_STATE_MAX_CHARS)
+    }
+    for name in _ENTITY_STATE_ATTRS:
+        published[name] = _bounded_text(
+            _enum_text(attributes.get(name)), _ENTITY_STATE_MAX_CHARS
+        )
+    return published
 
 
 def _coordinator(hass: HomeAssistant, entry: ConfigEntry):
@@ -3278,6 +5203,42 @@ _FETCH_MAX_AGE_S = 315_360_000
 _ADDHON_LABEL_RE = re.compile(r"ADDHON-[0-9]{3}")
 _FETCH_MAX_LABEL_ROWS = 20
 
+# Closed vocabularies for the command-catalog census. These are intentionally
+# duplicated instead of imported from the native client: diagnostics is the trust
+# boundary, and tests compare these literals with the producer's declarations so a
+# new producer token is denied as ``other`` until this reader explicitly admits it.
+_CATALOG_STATES = frozenset(
+    {"recorded", "never_ran", "client_absent", "unreadable"}
+)
+_CATALOG_SOURCES = frozenset({"live", "cache", "none"})
+_CATALOG_FAILURES = frozenset({"transport", "structural", "semantic"})
+_CATALOG_OUTCOMES = frozenset(
+    {"ok", "empty_payload", "invalid_payload", "missing_result", "nonzero_result"}
+)
+_CATALOG_ENRICHMENTS = frozenset({"ok", "empty", "raised", "invalid"})
+_CATALOG_REQUEST_FLAGS = (
+    "firmware",
+    "firmware_version",
+    "series",
+    "series_version",
+    "language",
+)
+# Restated here rather than imported, exactly like every other vocabulary in this
+# module: the sanitizer must not be able to widen because a producer widened.
+_CATALOG_SECTION_FLAGS = (
+    "appliance_model",
+    "settings",
+    "set_parameters",
+    "start_program",
+    "stop_program",
+)
+# HTTP range. A status is the one number in this row that a reader needs unbounded
+# ranges for, and 100..599 is the only range it can legitimately fall in.
+_CATALOG_STATUS_MIN = 100
+_CATALOG_STATUS_MAX = 599
+_CATALOG_DIGEST_RE = re.compile(r"[0-9a-f]{12}")
+_CATALOG_MAX_ROWS = 50
+
 
 def _closed_token(value, allowed: frozenset) -> str | None:
     """A token of `allowed`, or "other". NEVER an object chosen by the writer.
@@ -3331,6 +5292,99 @@ def _label_token(value) -> str | None:
     if type(value) is not str or not _ADDHON_LABEL_RE.fullmatch(value):
         return None
     return value
+
+
+def _catalog_digest(value) -> str | None:
+    """Return only the producer's fixed-width, nonreversible digest prefix."""
+    if type(value) is not str or not _CATALOG_DIGEST_RE.fullmatch(value):
+        return None
+    return value
+
+
+def _catalog_row(raw: Mapping) -> dict:
+    """Rebuild one observation without copying producer-owned keys or values."""
+    request = raw.get("request")
+    request = request if isinstance(request, Mapping) else {}
+    sections = raw.get("sections")
+    sections = sections if isinstance(sections, Mapping) else {}
+    return {
+        # WHAT the cloud answered, not just that it answered badly. `raw_entries=3,
+        # parsed_commands=0` says something came back; these say a `startProgram` was
+        # missing while `settings` was not, which is a different vendor fault from the
+        # reverse and reaches a reporter as the same blank appliance without them.
+        # Both are absent on a path that never received a response.
+        "status": _bounded_int(
+            raw.get("status"), _CATALOG_STATUS_MIN, _CATALOG_STATUS_MAX
+        ),
+        "sections": {
+            name: _closed_bool(sections.get(name))
+            for name in _CATALOG_SECTION_FLAGS
+        },
+        "source": _closed_token(raw.get("source"), _CATALOG_SOURCES),
+        "failure": _closed_token(raw.get("failure"), _CATALOG_FAILURES),
+        "live_outcome": _closed_token(
+            raw.get("live_outcome"), _CATALOG_OUTCOMES
+        ),
+        "code": _label_token(raw.get("code")),
+        "raw_entries": _bounded_int(raw.get("raw_entries"), 0, _FETCH_MAX_INT),
+        "parsed_commands": _bounded_int(
+            raw.get("parsed_commands"), 0, _FETCH_MAX_INT
+        ),
+        "cache_age_s": _bounded_int(
+            raw.get("cache_age_s"), 0, _FETCH_MAX_AGE_S
+        ),
+        "digest": _catalog_digest(raw.get("digest")),
+        "favourites": _closed_token(
+            raw.get("favourites"), _CATALOG_ENRICHMENTS
+        ),
+        "history": _closed_token(raw.get("history"), _CATALOG_ENRICHMENTS),
+        "request": {
+            name: _closed_bool(request.get(name))
+            for name in _CATALOG_REQUEST_FLAGS
+        },
+    }
+
+
+def _catalog_state(state: str, rows: list[dict] | None = None) -> dict:
+    """Build the stable two-key envelope used by every catalog census state."""
+    return {"state": state, "rows": rows if rows is not None else []}
+
+
+async def _command_catalog(hass: HomeAssistant, entry: ConfigEntry) -> dict:
+    """Read and independently sanitize the native catalog census.
+
+    The client owns a dedicated event-loop thread, so its synchronous bridge is
+    invoked through Home Assistant's executor rather than on the HA loop. This whole
+    helper is guarded because diagnostics must remain downloadable while either loop
+    or the session is being torn down.
+    """
+    try:
+        entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+        client = entry_data.get("client")
+        if client is None:
+            return _catalog_state("client_absent")
+        reader = getattr(client, "command_catalog_census", None)
+        if not callable(reader):
+            return _catalog_state("never_ran")
+        raw = await hass.async_add_executor_job(reader)
+        if not isinstance(raw, list):
+            return _catalog_state("unreadable")
+
+        rows: list[dict] = []
+        for candidate in raw:
+            if not isinstance(candidate, Mapping):
+                continue
+            rows.append(_catalog_row(candidate))
+            if len(rows) >= _CATALOG_MAX_ROWS:
+                break
+        if not rows:
+            return _catalog_state("never_ran" if not raw else "unreadable")
+        return _catalog_state("recorded", rows)
+    except Exception:  # noqa: BLE001 - diagnostics must degrade, never raise
+        # Deliberately omit ``exc_info``: an arbitrary reader exception may contain
+        # the same appliance/account identity this block exists to keep private.
+        _LOGGER.debug("Diagnostics debug: command catalog census unreadable")
+        return _catalog_state("unreadable")
 
 
 def _skip_census(raw) -> dict:
@@ -3644,6 +5698,11 @@ async def async_get_config_entry_diagnostics(
         # tokens, range-checked ints and a validated instant, so like `last_poll` it is
         # leak-proof by construction and skips _redact.
         "last_fetch": _last_fetch(hass, entry, now=now),
+        # Identity-free health for the schema that controls entity discovery. Read on
+        # the native client loop through HA's executor and rebuilt from diagnostics'
+        # own literals, so even a hostile/older producer cannot add a key or echo a
+        # token into a public dump.
+        "command_catalog": await _command_catalog(hass, entry),
         "appliances": appliances,
     }
 

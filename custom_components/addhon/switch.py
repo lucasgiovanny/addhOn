@@ -28,23 +28,33 @@ from .command_dispatch import CommandPatch, async_dispatch_patch
 from .const import (
     APPLIANCE_AC,
     APPLIANCE_AP,
+    APPLIANCE_DW,
     APPLIANCE_FR,
     APPLIANCE_FRE,
     APPLIANCE_HO,
     APPLIANCE_HW,
+    APPLIANCE_PROGRAM_GROUP,
     APPLIANCE_REF,
     APPLIANCE_TD,
-    APPLIANCE_WASH_GROUP,
     APPLIANCE_WC,
     APPLIANCE_WD,
     APPLIANCE_WM,
     CONF_ENABLE_DEBUG,
+    CONF_ENABLE_EXPERIMENTAL,
     CONF_ENABLE_MQTT_DEBUG,
     DOMAIN,
     WM_ATTR_STATUS,
 )
 from .debug_utils import redact_id
 from .hon_commands import command_param, settings_write_blocked
+from .hpwh import (
+    appliance_series,
+    boost_block,
+    boost_patch,
+    code as hpwh_code,
+    controls_supported,
+    raise_refusal,
+)
 from .hood import (
     HOOD_DELAY_STATUS_PARAM,
     HOOD_LIGHT_PARAM,
@@ -59,6 +69,7 @@ from .param_rollback import restore_params, snapshot_params
 from .program_options import (
     HonProgramOptionEntity,
     async_send_program,
+    is_half_load_with_diverter,
     normalize_code,
     option_choices,
 )
@@ -379,19 +390,67 @@ class HonProgramOptionSwitchDescription:
 # (anticrease is the WM/WD opt-toggle; antiCreaseTime is the TD timed variant).
 _WASH_TYPES = (APPLIANCE_WM, APPLIANCE_WD)
 _DRY_TYPES = (APPLIANCE_TD,)
+# Dishwasher (issue #106). Its own family rather than a member of `_WASH_TYPES`: the
+# option vocabulary barely overlaps the washer's (only `hygiene` is shared, and it is
+# shared by adding the type to that row below), and the legacy `optN` slots mean
+# different things on the two -- `opt7` is `extraRinse3` on a washer and `hygiene` here --
+# so no row may silently apply to both.
+_DW_TYPES = (APPLIANCE_DW,)
+# `hygiene` is the one option both families really have, with the same meaning and the
+# same wire name, so one row serves both and a second would be two entities for one idea.
+_HYGIENE_TYPES = (*_WASH_TYPES, *_DW_TYPES)
 _PROGRAM_OPTION_SWITCHES: tuple[HonProgramOptionSwitchDescription, ...] = (
     HonProgramOptionSwitchDescription(key="extra_rinse_1", param="extraRinse1", types=_WASH_TYPES, icon="mdi:water-plus"),
     HonProgramOptionSwitchDescription(key="extra_rinse_2", param="extraRinse2", types=_WASH_TYPES, icon="mdi:water-plus"),
     HonProgramOptionSwitchDescription(key="extra_rinse_3", param="extraRinse3", types=_WASH_TYPES, icon="mdi:water-plus"),
     HonProgramOptionSwitchDescription(key="acquaplus", param="acquaplus", types=_WASH_TYPES, icon="mdi:water"),
     HonProgramOptionSwitchDescription(key="prewash", param="prewash", types=_WASH_TYPES, icon="mdi:water-sync"),
-    HonProgramOptionSwitchDescription(key="hygiene", param="hygiene", types=_WASH_TYPES, icon="mdi:bacteria"),
+    HonProgramOptionSwitchDescription(key="hygiene", param="hygiene", types=_HYGIENE_TYPES, icon="mdi:bacteria"),
     HonProgramOptionSwitchDescription(key="anticrease", param="anticrease", types=_WASH_TYPES, icon="mdi:tshirt-crew"),
     HonProgramOptionSwitchDescription(key="good_night", param="goodNight", types=_WASH_TYPES, icon="mdi:weather-night"),
     HonProgramOptionSwitchDescription(key="sterilization", param="sterilizationStatus", types=_DRY_TYPES, icon="mdi:bacteria-outline"),
     HonProgramOptionSwitchDescription(key="tumbling", param="tumblingStatus", types=_DRY_TYPES, icon="mdi:tumble-dryer"),
-    HonProgramOptionSwitchDescription(key="permanent_press", param="permanentPressStatus", types=_DRY_TYPES, icon="mdi:tshirt-crew-outline"),
+    # Keep Fresh. The app's registry declares it for WM/WD/TD/DW/LC alike
+    # (`KEEP_FRESH_TITLE`, apk2 decomp.txt:994522), and issue #112 saw it on the wire as
+    # the user's choice on three washers of two brands.
+    HonProgramOptionSwitchDescription(key="permanent_press", param="permanentPressStatus", types=(*_WASH_TYPES, *_DRY_TYPES), icon="mdi:tshirt-crew-outline"),
     HonProgramOptionSwitchDescription(key="anti_crease_time", param="antiCreaseTime", types=_DRY_TYPES, icon="mdi:tshirt-crew"),
+    # Washer options of the newer schemas (issue #112), each sent by the official app as
+    # the user's choice (command history of two reporters) and each in the app's option
+    # registry for washers (apk2 decomp.txt:994341, 995034, 994832). None of them takes
+    # part in an exclusion rule of the app (`update`, apk2 decomp.txt:2637781).
+    #
+    # `nightWashStatus` is the newer name of the `goodNight` option above: the app labels
+    # both GOODNIGHT and writes whichever the schema has, so a model has one or the other.
+    HonProgramOptionSwitchDescription(key="night_wash", param="nightWashStatus", types=_WASH_TYPES, icon="mdi:weather-night"),
+    HonProgramOptionSwitchDescription(key="silent_mode", param="silentMode", types=_WASH_TYPES, icon="mdi:volume-off"),
+    # The soak pre-wash is a range 0..2 step 2: on is "2". The token resolution in
+    # `HonProgramOptionSwitch` (off "0", on = the first other value) gives exactly that,
+    # as the app's own toggle rule does (step == max -> toggle, on = max).
+    HonProgramOptionSwitchDescription(key="soak_prewash", param="haier_SoakPrewashSelection", types=_WASH_TYPES, icon="mdi:water-sync"),
+    # Quick wash and intensive (issue #112): settable in about a third of the programmes
+    # of the Candy reporter's washer. Mutually exclusive, as in the app: turning one on
+    # buffers "0" for the other (`EXCLUSIVE_OPTION_GROUPS` in program_options.py).
+    HonProgramOptionSwitchDescription(key="fast_mode", param="fastMode", types=_WASH_TYPES, icon="mdi:run-fast"),
+    HonProgramOptionSwitchDescription(key="intensive_mode", param="intensiveMode", types=_WASH_TYPES, icon="mdi:arm-flex"),
+    # Dishwasher options. Every one is a startProgram parameter the XS 6B0S3FSB of #106
+    # declares as range 0..1, i.e. exactly what the app renders as a toggle on a DW
+    # (`isOnOffValueDw`, decomp.txt:1755771). Labels follow the app's own
+    # `DW_CMD&CTRL.PROGRAM_CYCLE_DETAIL_OTHER_OPTIONS.*` keys (decomp.txt:975324-975627).
+    #
+    # NOT here, deliberately: `threeInOne`, `autoDose` and `opt10`. On that appliance they
+    # are fixed in 42 programmes out of 42, so the gate would refuse them anyway, and a row
+    # that can never produce an entity is a row nobody can tell is dead.
+    #
+    # `tabStatus` has no label anywhere in the app. It is the older name of the same
+    # 3-in-1 tablets option `threeInOne` names on newer models, so it takes that label
+    # under the key `tabs` rather than inventing a second name for one idea.
+    HonProgramOptionSwitchDescription(key="eco_express", param="ecoExpress", types=_DW_TYPES, icon="mdi:leaf"),
+    HonProgramOptionSwitchDescription(key="half_load", param="halfLoad", types=_DW_TYPES, icon="mdi:fraction-one-half"),
+    HonProgramOptionSwitchDescription(key="extra_dry", param="extraDry", types=_DW_TYPES, icon="mdi:hair-dryer"),
+    HonProgramOptionSwitchDescription(key="intensive", param="intensive", types=_DW_TYPES, icon="mdi:car-turbocharger"),
+    HonProgramOptionSwitchDescription(key="auto_open_door", param="openDoor", types=_DW_TYPES, icon="mdi:door-open"),
+    HonProgramOptionSwitchDescription(key="tabs", param="tabStatus", types=_DW_TYPES, icon="mdi:cube-outline"),
 )
 
 
@@ -409,7 +468,9 @@ def _param_snapshot(params) -> dict:
     }
 
 
-def _appliance_switches(coordinator, appliance_id: str, data: dict, client) -> list:
+def _appliance_switches(
+    coordinator, appliance_id: str, data: dict, client, experimental: bool = False
+) -> list:
     """Every switch ONE appliance contributes, or [] when it contributes none.
 
     Extracted from the setup loop so an appliance whose schema or state trips an
@@ -430,7 +491,7 @@ def _appliance_switches(coordinator, appliance_id: str, data: dict, client) -> l
         app_type,
         _command_names(appliance),
     )
-    if app_type in APPLIANCE_WASH_GROUP:
+    if app_type in APPLIANCE_PROGRAM_GROUP:
         if appliance and hasattr(appliance, "commands"):
             cmds = getattr(appliance, "commands", None)
             cmds = cmds if isinstance(cmds, dict) else {}
@@ -446,8 +507,14 @@ def _appliance_switches(coordinator, appliance_id: str, data: dict, client) -> l
         # Writable program-option switches (#35): created only for the params this
         # model genuinely exposes as settable in its startProgram schema.
         created_opts: list[str] = []
+        # Issue #106: where the app makes the half load a basket choice, the basket select
+        # carries it and Start derives `halfLoad` from the basket (button.py), so a half-load
+        # switch would only be overwritten.
+        basket_carries_half_load = app_type == APPLIANCE_DW and is_half_load_with_diverter(appliance)
         for desc in _PROGRAM_OPTION_SWITCHES:
             if app_type not in desc.types:
+                continue
+            if basket_carries_half_load and desc.param == "halfLoad":
                 continue
             if not HonProgramOptionSwitch.supports(appliance, desc.param):
                 continue
@@ -550,6 +617,17 @@ def _appliance_switches(coordinator, appliance_id: str, data: dict, client) -> l
                 continue
             found.append(HonSettingsSwitch(coordinator, appliance_id, desc, client))
             created.append(desc.key)
+        # Upstream's app-shaped boost (sparse setParameters), experimental: only where the
+        # settings boost above was gated out because a legacy write would be swallowed.
+        if (
+            app_type == APPLIANCE_HW
+            and experimental
+            and "boost" not in created
+            and settings_param(appliance, "boostStatus") is not None
+            and controls_supported(appliance_series(appliance))
+        ):
+            found.append(HonHeatPumpBoostSwitch(coordinator, appliance_id, client))
+            created.append("boost_switch")
         _LOGGER.debug(
             "Switch debug: settings switches '%s' id=%s type=%s -> %d %s",
             redact_id(data.get("name"), appliance_id), redact_id(appliance_id),
@@ -624,7 +702,13 @@ async def async_setup_entry(
     for appliance_id, data in coordinator_data_map(coordinator).items():
         try:
             entities.extend(
-                _appliance_switches(coordinator, appliance_id, data, client)
+                _appliance_switches(
+                    coordinator,
+                    appliance_id,
+                    data,
+                    client,
+                    bool((getattr(entry, "options", None) or {}).get(CONF_ENABLE_EXPERIMENTAL, False)),
+                )
             )
         except Exception:  # noqa: BLE001 - one appliance must not cost the rest
             _LOGGER.exception(
@@ -653,6 +737,35 @@ async def async_setup_entry(
         )
     )
     async_add_entities(entities)
+
+class HonHeatPumpBoostSwitch(HonBaseEntity, SwitchEntity):
+    """Boost of the heat-pump water heater (#113), gated like the app's toggle."""
+
+    _attr_translation_key = "boost"
+    _attr_icon = "mdi:rocket-launch"
+
+    def __init__(self, coordinator, appliance_id: str, client=None) -> None:
+        super().__init__(coordinator, appliance_id, client)
+        self._attr_unique_id = f"{appliance_id}_boost_switch"
+
+    @property
+    def is_on(self) -> bool | None:
+        value = hpwh_code(self._get_attr("boostStatus"))
+        return None if value is None else value == "1"
+
+    async def async_turn_on(self, **kwargs) -> None:
+        await self._set(True)
+
+    async def async_turn_off(self, **kwargs) -> None:
+        await self._set(False)
+
+    async def _set(self, on: bool) -> None:
+        raise_refusal(boost_block(self._get_attr, turning_on=on))
+        await async_dispatch_patch(
+            self.hass, self._hon_client, self._appliance, boost_patch(on)
+        )
+        await self._async_request_command_refresh()
+
 
 class HonWashingMachinePauseSwitch(HonBaseEntity, SwitchEntity):
     """Switch to pause / resume the washer program."""
@@ -1267,12 +1380,16 @@ class HonProgramOptionSwitch(HonProgramOptionEntity, SwitchEntity):
         self._attr_unique_id = f"{appliance_id}_opt_{description.key}"
         if description.icon:
             self._attr_icon = description.icon
-        # Resolve on/off tokens from the device schema (the param is resolved + cached once
-        # by the mixin): off = "0" (or the lowest value), on = the first value that is not
-        # off. Handles plain 0/1 AND value-pair ranges such as antiCreaseTime[0,360].
-        choices = option_choices(self._option_param) if self._option_param is not None else []
-        self._off = "0" if "0" in choices else (choices[0] if choices else "0")
-        self._on = next((c for c in choices if c != self._off), "1")
+        # Resolve on/off tokens from the device schema: off = "0" (or the lowest value), on =
+        # the first value that is not off. Handles plain 0/1 AND value-pair ranges such as
+        # antiCreaseTime[0,360]. Re-resolved per SELECTED program (issue #98): a program that
+        # offers a different pair -- antiCreaseTime[0,360] on one, [0,180] on another -- must
+        # buffer ITS token, not the one the merged superset happened to be widest on.
+        self._off = "0"
+        self._on = "1"
+        self._tokens_param = None
+        self._tokens_built = False
+        self._refresh_tokens()
         _LOGGER.debug(
             "Switch debug: init option switch '%s' id=%s param=%s off=%s on=%s",
             redact_id(self._attr_unique_id, appliance_id),
@@ -1282,17 +1399,34 @@ class HonProgramOptionSwitch(HonProgramOptionEntity, SwitchEntity):
             self._on,
         )
 
+    def _refresh_tokens(self) -> None:
+        """Re-resolve the on/off tokens when the selected program changes the parameter.
+
+        Memoized on the resolved parameter OBJECT (``is``, not id(), and the reference keeps
+        it alive) exactly as the option select's map cache is."""
+        param = self._selected_option_param()
+        if self._tokens_built and param is self._tokens_param:
+            return
+        self._tokens_param = param
+        self._tokens_built = True
+        choices = option_choices(param) if param is not None else []
+        self._off = "0" if "0" in choices else (choices[0] if choices else "0")
+        self._on = next((c for c in choices if c != self._off), "1")
+
     @property
     def is_on(self) -> bool | None:
         raw = self._current_raw()
         if raw is None:
             return None
+        self._refresh_tokens()
         return normalize_code(raw) != self._off
 
     async def async_turn_on(self, **kwargs) -> None:
+        self._refresh_tokens()
         self._buffer(self._on)
 
     async def async_turn_off(self, **kwargs) -> None:
+        self._refresh_tokens()
         self._buffer(self._off)
 
 

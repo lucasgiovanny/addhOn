@@ -30,7 +30,7 @@ from .air_purifier import (
     reports_attribute,
 )
 from .base_entity import HonBaseEntity, coordinator_data_map
-from .command_dispatch import async_dispatch_patch
+from .command_dispatch import CommandPatch, async_dispatch_patch
 from .const import (
     AC_ATTR_SWING_H,
     AC_ATTR_SWING_V,
@@ -38,17 +38,19 @@ from .const import (
     AC_SWING_V_PARAM,
     APPLIANCE_AC,
     APPLIANCE_AP,
+    APPLIANCE_DW,
     APPLIANCE_FR,
     APPLIANCE_FRE,
     APPLIANCE_HOB,
     APPLIANCE_HW,
     APPLIANCE_IH,
+    APPLIANCE_PROGRAM_GROUP,
     APPLIANCE_REF,
     APPLIANCE_TD,
-    APPLIANCE_WASH_GROUP,
     APPLIANCE_WD,
     APPLIANCE_WM,
     DIRTY_LEVEL_LABELS,
+    DIVERTER_LEVEL_LABELS,
     DOMAIN,
     DRY_LEVEL_LABELS_TD,
     DRY_LEVEL_LABELS_WM,
@@ -63,12 +65,18 @@ from .const import (
 )
 from .debug_utils import redact_id, redact_store
 from .hob import HOB_POWER_LIMIT_PARAM, HOB_SETTINGS_COMMAND, power_limit_levels
-from .hon_commands import async_send_command, command_param, param_range
+from .hon_commands import (
+    async_send_command,
+    command_param,
+    get_command,
+    param_range,
+)
 from .program_labels import for_coordinator
 from .ac_command import async_send_settings, param_allowed_values, settings_param
 from .program_options import (
     HonProgramOptionEntity,
     async_send_program,
+    is_settable_option,
     normalize_code,
     option_choices,
 )
@@ -76,9 +84,13 @@ from .ref_programs import (
     REF_MY_ZONE_PARAM,
     REF_MY_ZONE_ZONE,
     REF_PARAM_TO_FLAG,
+    STARTPROGRAM,
+    STOPPROGRAM,
+    flag_codes,
     has_replacement_controls,
     my_zone_code_for_value,
     my_zone_codes,
+    residual_codes,
 )
 
 # Air purifier aroma: the state attribute and the two custom-timing parameters.
@@ -126,6 +138,90 @@ def disambiguate_labels(base: dict[str, str]) -> dict[str, str]:
     }
 
 
+# Program list of the washer/dryer/dishwasher select (#71). The hOn app's own list is
+# written last by `filterProgramListEpic` (apk2 decomp.txt:1395015): a favourite, or a
+# program whose `programFamily` holds one of these words (`DashboardDownloadPrograms`
+# @1031170). What it leaves out are the `care` / `guided_voice` variants its garment and
+# guided-wash flows start by name -- and on a real HW80 those are the hidden twin of every
+# translated label that collided (91 programs, 7 collisions in Greek; none once dropped).
+_APP_LISTED_FAMILIES = frozenset({"dashboard", "download", "hidden"})
+# Listed on top of the app: the families its Maintenance screen starts the check-up by
+# (the card @3171144-3171178, the epic @1410345). The app takes HQD_CHECKUP out by key and
+# a `diagnostic`-only check-up out by family, but HA has no Maintenance screen, so this
+# select is the only place left to start one from.
+_MAINTENANCE_FAMILIES = frozenset({"diagnostic", "cleaning"})
+_LISTED_FAMILIES = _APP_LISTED_FAMILIES | _MAINTENANCE_FAMILIES
+
+
+def _family_words(param) -> frozenset[str]:
+    """The words of a `programFamily` parameter, or an empty set.
+
+    The schema says `enumValues: ['hidden', 'maintenance']` with `defaultValue:
+    '[hidden|maintenance]'`, and the engine hands both back through `clean_value`, so a
+    value may arrive as a word or as the joined `hidden_maintenance`. Splitting on both
+    separators reads every shape as the same words (no family word observed contains one).
+    """
+    values = getattr(param, "values", None) if param is not None else None
+    if not isinstance(values, (list, tuple)):
+        return frozenset()
+    return frozenset(
+        word
+        for value in values
+        for word in str(value).strip().strip("[]").lower().replace("|", "_").split("_")
+        if word
+    )
+
+
+def listed_programs(appliance, programs: dict[str, str]) -> dict[str, str]:
+    """`programs` narrowed to the ones the program select lists (#71), order kept.
+
+    Read off `startProgram`'s categories, where the app reads `programFamily`. Listed: a
+    favourite (the engine's `favourite` marker -- the app keeps every favourite), a program
+    whose family names a listed word, and a program with no family at all, because one we
+    cannot classify is not one we hide. If the rule would leave no program but favourites
+    it is not applied: an empty select on a catalogue shape never seen is worse than the
+    full list it replaces.
+
+    The select only: the engine keeps every category, so a hidden program started from the
+    app is still recovered from the history and named by the program-name sensor.
+    """
+    command = get_command(appliance, STARTPROGRAM)
+    categories = getattr(command, "categories", None) if command is not None else None
+    if not isinstance(categories, dict):
+        return programs
+    listed: dict[str, str] = {}
+    dropped: list[str] = []
+    catalogue_listed = 0
+    for code, label in programs.items():
+        params = getattr(categories.get(code), "parameters", None)
+        params = params if isinstance(params, dict) else {}
+        favourite = params.get("favourite")
+        if favourite is not None and str(getattr(favourite, "value", "")) == "1":
+            listed[code] = label
+            continue
+        words = _family_words(params.get("programFamily"))
+        if not words or words & _LISTED_FAMILIES:
+            listed[code] = label
+            catalogue_listed += 1
+        else:
+            dropped.append(code)
+    if not dropped:
+        return programs
+    if not catalogue_listed:
+        _LOGGER.debug(
+            "Select debug: program list filter would keep no program; listing all %d",
+            len(programs),
+        )
+        return programs
+    # Safe to name: a favourite is never dropped, so every code here is a catalogue slug.
+    _LOGGER.debug(
+        "Select debug: %d program(s) left out of the list as the app does: %s",
+        len(dropped),
+        dropped,
+    )
+    return listed
+
+
 @dataclass(frozen=True, kw_only=True)
 class HonProgramOptionSelectDescription:
     """A categorical program option rendered as a select (#35).
@@ -148,6 +244,7 @@ class HonProgramOptionSelectDescription:
 
 _WASH_TYPES = (APPLIANCE_WM, APPLIANCE_WD)
 _DRY_TYPES = (APPLIANCE_TD,)
+_DW_TYPES = (APPLIANCE_DW,)
 
 # Candidate program-option selects, capability-gated by the device schema. spin/temp are
 # numeric enums on the real washers -> selects with raw numeric labels (no state block).
@@ -179,9 +276,27 @@ _PROGRAM_OPTION_SELECTS: tuple[HonProgramOptionSelectDescription, ...] = (
         key="dirty_level", param="dirtyLevel", translation_key="dirty_level",
         types=_WASH_TYPES, label_map=DIRTY_LEVEL_LABELS, icon="mdi:liquid-spot",
     ),
+    # Dishwasher basket selector (issue #106): settable in 42 programmes out of 43 on the
+    # XS 6B0S3FSB. In the app it is reached THROUGH the half-load toggle, which opens it as
+    # a drawer (decomp.txt:4510515); Home Assistant has no control that opens another, so
+    # it stands on its own here. Where the app couples the two
+    # (`is_half_load_with_diverter`), this select also carries the half load: no half-load
+    # switch is built and Start derives `halfLoad` from the basket.
+    HonProgramOptionSelectDescription(
+        key="diverter_level", param="diverterLevel", translation_key="diverter_level",
+        types=_DW_TYPES, label_map=DIVERTER_LEVEL_LABELS,
+        icon="mdi:arrow-expand-vertical",
+    ),
     HonProgramOptionSelectDescription(
         key="steam_level", param="steamLevel", translation_key="steam_level",
         types=_WASH_TYPES, label_map=STEAM_LEVEL_LABELS, icon="mdi:weather-fog",
+    ),
+    # Number of rinses (issue #112), a range 0..5 on the newer washer schemas. The app
+    # offers it as a list of values ("Number of rinses", apk2 decomp.txt:994554), so it is
+    # a select of the raw values the selected programme allows.
+    HonProgramOptionSelectDescription(
+        key="rinse_iterations", param="rinseIterations",
+        translation_key="rinse_iterations", types=_WASH_TYPES, icon="mdi:water-plus",
     ),
 )
 
@@ -329,8 +444,8 @@ async def async_setup_entry(
             # The single program select (#40) survives ONLY where nothing better exists.
             # See `HonRefProgramSelect.supports_appliance` for the whole argument; the
             # short version is that on a fridge that gets the flag switches or the drawer
-            # select it is not redundant, it is wrong -- its `off` sends a four-flag
-            # `stopProgram` that clears modes the user did not ask about.
+            # select it is not redundant, it is wrong -- a mutually-exclusive dropdown
+            # over registers the appliance drives independently.
             if HonRefProgramSelect.supports_appliance(appliance):
                 entities.append(HonRefProgramSelect(coordinator, appliance_id, client))
                 _LOGGER.info("Added REF program select: id=%s", redact_id(appliance_id))
@@ -452,7 +567,7 @@ async def async_setup_entry(
                     app_type,
                 )
             continue
-        if app_type not in APPLIANCE_WASH_GROUP:
+        if app_type not in APPLIANCE_PROGRAM_GROUP:
             _LOGGER.debug("Select debug: appliance id=%s ignored, type=%s", redact_id(appliance_id), app_type)
             continue
         if HonProgramSelect.supports_appliance(appliance):
@@ -503,7 +618,8 @@ class HonProgramSelect(HonBaseEntity, SelectEntity):
         self._program_map: dict[str, str] = {}
         appliance = self._appliance
         if appliance is not None:
-            self._program_map = self._load_programs(appliance)
+            # Only the programs the app lists (#71); see listed_programs.
+            self._program_map = listed_programs(appliance, self._load_programs(appliance))
 
         # Readable program names (#71). The schema gives no labels -- `_load_programs`
         # can only echo the code back -- so `hqd_autoclean` reached the UI verbatim.
@@ -756,7 +872,26 @@ class HonProgramSelect(HonBaseEntity, SelectEntity):
                 sorted(cleared) if isinstance(cleared, dict) else None,
             )
         _LOGGER.debug("Select debug: after selection store=%s", redact_store(store))
-        self.async_write_ha_state()
+        # Re-render the WHOLE coordinator, not just this select. The option entities now
+        # derive their value set, range and on/off tokens from the pending program
+        # (`HonProgramOptionEntity._selected_option_param`), and their buffered values were
+        # just cleared above -- neither is visible until something writes their state, so a
+        # bare `self.async_write_ha_state()` left every option control showing the previous
+        # program's choices until the next poll, up to a whole scan interval later. A user
+        # picking one of those stale values would then be refused by the write-time check
+        # (PR #103 review, greptile P1).
+        #
+        # The coordinator broadcast is deliberately preferred over a dispatcher signal: it
+        # is exactly what every poll already does, costs one state write per entity and no
+        # I/O, and needs no per-entity subscribe/unsubscribe bookkeeping. It is wider than
+        # this appliance (the account's other appliances re-render too), which is the price
+        # paid for not introducing a signal layer for a single caller.
+        #
+        # This select's own state rides along: a CoordinatorEntity registers
+        # `_handle_coordinator_update` as a listener when it is added to hass, so the
+        # broadcast covers it and a separate `async_write_ha_state()` would only write it
+        # twice.
+        self.coordinator.async_update_listeners()
 
 
 class HonProgramOptionSelect(HonProgramOptionEntity, SelectEntity):
@@ -776,40 +911,112 @@ class HonProgramOptionSelect(HonProgramOptionEntity, SelectEntity):
         self._attr_unique_id = f"{appliance_id}_opt_{description.key}"
         if description.icon:
             self._attr_icon = description.icon
-        label_map = description.label_map or {}
-        # The param is resolved + cached once by the mixin; materialize its codes here.
-        choices = (
-            option_choices(self._option_param, description.drop)
-            if self._option_param is not None
-            else []
-        )
-        # raw schema value -> base label (label map, raw value as fallback).
-        base_keys = {raw: label_map.get(raw, raw) for raw in choices}
-        # Collision-aware disambiguation (PR #38 / Greptile P2): when two EXPOSED raw codes
-        # share a label (DRY_LEVEL_LABELS_TD maps e.g. 1 & 12 both to "iron_dry"), suffixing
-        # ONLY the colliding ones with their raw code keeps every code selectable and keeps
-        # the reverse map injective. Non-colliding labels keep their translatable
-        # `state.<key>`; a suffixed colliding key renders literally (rare-model-only).
-        self._raw_to_key: dict[str, str] = disambiguate_labels(base_keys)
-        self._key_to_raw: dict[str, str] = {key: raw for raw, key in self._raw_to_key.items()}
-        # One distinct option per exposed raw code (keys are now unique; order preserved).
-        self._attr_options = list(self._raw_to_key.values())
+        self._label_map = description.label_map or {}
+        # The option set is rebuilt whenever the resolved parameter changes -- which is what
+        # selecting another program does, since each startProgram category carries its own
+        # parameter object (issue #98). Built eagerly here so a construction-time schema
+        # error surfaces at setup rather than on the first frontend read.
+        self._raw_to_key: dict[str, str] = {}
+        self._key_to_raw: dict[str, str] = {}
+        self._maps_param = None
+        self._maps_built = False
+        self._rebuild_maps()
         _LOGGER.debug(
             "Select debug: init option select '%s' id=%s param=%s options=%s",
             redact_id(self._attr_unique_id, appliance_id),
             redact_id(appliance_id),
             description.param,
-            self._attr_options,
+            list(self._raw_to_key.values()),
         )
+
+    def _rebuild_maps(self) -> None:
+        """Rebuild the raw<->label maps from the parameter of the SELECTED program.
+
+        Memoized on the resolved parameter OBJECT (compared with ``is``, so no id() reuse
+        can alias two categories, and the reference keeps the object alive to guarantee
+        it): a program change resolves to a different category's parameter and rebuilds,
+        while a program that does not narrow this option resolves to the same merged
+        parameter and costs one identity check."""
+        pinned_param, pinned = self._pinned_choice()
+        param = pinned_param if pinned is not None else self._selected_option_param(self._desc.drop)
+        if self._maps_built and param is self._maps_param:
+            return
+        self._maps_param = param
+        self._maps_built = True
+        if pinned is not None:
+            choices = [pinned]
+        else:
+            choices = option_choices(param, self._desc.drop) if param is not None else []
+        # raw schema value -> base label (label map, raw value as fallback).
+        base_keys = {raw: self._label_map.get(raw, raw) for raw in choices}
+        # Collision-aware disambiguation (PR #38 / Greptile P2): when two EXPOSED raw codes
+        # share a label (DRY_LEVEL_LABELS_TD maps e.g. 1 & 12 both to "iron_dry"), suffixing
+        # ONLY the colliding ones with their raw code keeps every code selectable and keeps
+        # the reverse map injective. Non-colliding labels keep their translatable
+        # `state.<key>`; a suffixed colliding key renders literally (rare-model-only).
+        self._raw_to_key = disambiguate_labels(base_keys)
+        self._key_to_raw = {key: raw for raw, key in self._raw_to_key.items()}
+
+    def _pinned_choice(self):
+        """``(param, value)`` when the program this control describes PINS the option.
+
+        The program is the selected one, else the active category -- the same pair
+        ``_selected_option_param`` walks. Pinned means present there but not settable
+        (``fixed``, or a single reachable value). The app shows such an option locked at
+        its value (`setVisibility`, apk2 decomp.txt:1394296), so the select offers that one
+        value instead of falling back to another program's list (#112: Eco 40-60 pins spin
+        to 1400 on a real HW80, and the fallback list stopped at 1000 and read `unknown`).
+
+        On a FAVOURITE the value is the one it saved, not the base programme's pin: the
+        favourite is the user's configuration, as ``_prescribed_raw`` reads it and as the
+        app fills it (@3617979). The base pin would read `unknown` beside the saved value
+        and, once picked, replace it (PR #120 review).
+
+        ``(None, None)`` otherwise, and also when the pinned value is one of the
+        description's sentinels: a sentinel is never offered, so the select would be left
+        with no option at all, and the old fallback is kept instead."""
+        favourite = False
+        if self._selected_program_code() is not None:
+            candidate = self._category_option_param()
+            favourite = getattr(self._selected_category(), "is_favourite", False)
+        else:
+            candidate = self._active_option_param()
+        if candidate is None or is_settable_option(candidate, self._desc.drop):
+            return None, None
+        value = None if favourite else getattr(candidate, "schema_value", None)
+        if value is None:
+            value = getattr(candidate, "value", None)
+        value = normalize_code(value)
+        if value is None or value in self._desc.drop:
+            return None, None
+        return candidate, value
+
+    def _renderable(self, raw) -> bool:
+        # A prescribed code this select does not offer would blank the entity; the device
+        # reading is the honest answer instead. Real on the reporter's dump: `delicati_59`
+        # pins temp to a code the merged control does not carry.
+        self._rebuild_maps()
+        return normalize_code(raw) in self._raw_to_key
+
+    @property
+    def options(self) -> list[str]:
+        # One distinct option per exposed raw code (keys are unique; order preserved).
+        self._rebuild_maps()
+        return list(self._raw_to_key.values())
 
     @property
     def current_option(self) -> str | None:
         raw = self._current_raw()
         if raw is None:
             return None
+        self._rebuild_maps()
+        # None when the live device value is outside what the SELECTED program offers (the
+        # machine still reports the finished cycle's setting). HA renders that as unknown,
+        # which is honest: the value is not one the pending program would accept.
         return self._raw_to_key.get(normalize_code(raw))
 
     async def async_select_option(self, option: str) -> None:
+        self._rebuild_maps()
         raw = self._key_to_raw.get(option)
         if raw is None:
             raise HomeAssistantError(
@@ -817,7 +1024,7 @@ class HonProgramOptionSelect(HonProgramOptionEntity, SelectEntity):
                 translation_key="invalid_setpoint",
                 translation_placeholders={
                     "value": option,
-                    "allowed": ", ".join(self._attr_options),
+                    "allowed": ", ".join(self._raw_to_key.values()),
                 },
             )
         self._buffer(raw)
@@ -859,6 +1066,35 @@ class HonRefProgramSelect(HonBaseEntity, SelectEntity):
             self._program_codes = list(
                 HonProgramSelect._program_values(command, param_name).keys()
             )
+        # PARTIAL replacement: carry ONLY what the per-mode controls do not.
+        #
+        # `has_replacement_controls` already refuses to build this entity when the
+        # switches, the drawer select and the preset buttons cover the whole enum, which
+        # is the case on every catalogue this repository holds. It permits the entity
+        # when they do NOT -- and then a full option list would put two controls on the
+        # same registers (this select and the switch would both own the flag, and the
+        # select's exclusivity would make picking one mode read as stopping the others),
+        # and would hand back the drawer codes that `select.my_zone_mode` already owns.
+        #
+        # The `off` no longer widens that overlap: it names the flags of the programs it
+        # offers and nothing else. It used to be a bare full-command `stopProgram`, i.e.
+        # the four-flag reset, which turned the overlap into an active regression.
+        #
+        # Restricting to the residual keeps both properties at once: no register has two
+        # writers, and no offered program is left with no control at all. It also drops
+        # the user's saved favourites from the list -- `residual_codes` is computed over
+        # catalogue programs only -- which is the correct side to err on for a value
+        # that is free text the user typed.
+        # Only when the residual is NON-EMPTY. An empty one means the replacements
+        # cover the enum, `supports_appliance` refuses the entity and production never
+        # reaches here; narrowing the list to nothing in that case would only break a
+        # direct construction of this class into a select with no options at all.
+        if flag_codes(self._appliance) or my_zone_codes(self._appliance):
+            residual = set(residual_codes(self._appliance))
+            if residual:
+                self._program_codes = [
+                    code for code in self._program_codes if code in residual
+                ]
         self._attr_options = [REF_PROGRAM_OFF, *self._program_codes]
         _LOGGER.debug(
             "Select debug: initialized REF program '%s' id=%s options=%s",
@@ -900,11 +1136,14 @@ class HonRefProgramSelect(HonBaseEntity, SelectEntity):
         built per ZONE (`dataSourceForDemo`, decomp.txt:2838247-2838365) with two mode
         drawers and a My Zone card, never one program list. Where we can build those
         per-mode controls, keeping this one alongside them is not redundancy, it is a
-        second control writing the same registers with a different meaning of "off":
-        selecting ``off`` here sends the four-flag reset that the official app never
-        sends (it sends `stopProgram` with the single flag to clear --
+        second control over the same registers with a different model of them: one
+        winner at a time, where the appliance has four independent booleans.
+
+        Its ``off`` used to make that worse by sending the four-flag reset the official
+        app never sends (the app sends `stopProgram` with the single flag to clear --
         apk/dump/ref_10136/attributes.json, commandHistory, `deviceModel: "BVL"`), so it
-        would clear three modes to turn one off.
+        cleared three modes to turn one off. It now writes only the flags of the
+        programs it offers, which is why the residual case below is survivable at all.
 
         Evaluated from THIS appliance's live schema, never from a model or series list,
         and through `ref_programs.has_replacement_controls` so the entity that steps
@@ -1036,11 +1275,51 @@ class HonRefProgramSelect(HonBaseEntity, SelectEntity):
             )
         try:
             if option == REF_PROGRAM_OFF:
+                # Clear ONLY the flags this select can set.
+                #
+                # The bare `async_send_command(stopProgram, {})` this used to be goes
+                # through the FULL-command sender, which serialises every parameter the
+                # command declares -- on this family all four mode flags, at their
+                # default "0". That is the four-flag reset, and it is the same defect
+                # `switch.py`'s mode table was written to fix from the other side: the
+                # official app never sends it. Its own `commandHistory`
+                # (apk/dump/ref_10136/attributes.json, `deviceModel: "BVL"`) carries
+                # `{"commandName": "stopProgram", "parameters": {"intelligenceMode":
+                # "0"}}` -- one parameter, the mode being switched off.
+                #
+                # It stopped being merely unfaithful when this select started surviving
+                # alongside the per-mode switches (the residual case above). Two controls
+                # then share `stopProgram`, and stopping a residual program would switch
+                # off Super Cool, Auto-set and Holiday on the way past -- modes this
+                # select does not offer, does not display, and whose switches the user
+                # had set deliberately.
+                #
+                # A sparse patch carries the requested keys plus whatever the schema
+                # marks mandatory, so an `off` that owns no flag at all -- a select left
+                # with residual programs the shadow reports through `programName` rather
+                # than through a register -- still sends a real `stopProgram`, just
+                # without claiming any flag it has no business writing.
+                stop = get_command(appliance, STOPPROGRAM)
+                stop_params = (
+                    getattr(stop, "parameters", None) if stop is not None else None
+                )
+                stop_params = stop_params if isinstance(stop_params, dict) else {}
+                owned = {
+                    flag: "0"
+                    for flag, code in _REF_MODE_FLAG_TO_PROGRAM.items()
+                    if code in self._program_codes and flag in stop_params
+                }
                 _LOGGER.info(
-                    "Select: REF program off -> stopProgram id=%s",
+                    "Select: REF program off -> stopProgram flags=%s id=%s",
+                    sorted(owned),
                     redact_id(self._appliance_id),
                 )
-                await async_send_command(self.hass, client, appliance, "stopProgram", {})
+                await async_dispatch_patch(
+                    self.hass,
+                    client,
+                    appliance,
+                    CommandPatch(STOPPROGRAM, owned, action="ref_program_off"),
+                )
             else:
                 _LOGGER.info(
                     "Select: REF program '%s' -> startProgram id=%s",

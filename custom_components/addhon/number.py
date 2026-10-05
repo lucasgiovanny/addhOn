@@ -64,9 +64,8 @@ from .const import (
     APPLIANCE_HO,
     APPLIANCE_HW,
     APPLIANCE_OV,
+    APPLIANCE_PROGRAM_GROUP,
     APPLIANCE_REF,
-    APPLIANCE_TD,
-    APPLIANCE_WASH_GROUP,
     APPLIANCE_WC,
     APPLIANCE_WD,
     APPLIANCE_WM,
@@ -79,6 +78,7 @@ from .hon_commands import (
     async_send_command,
     command_param,
     find_settings_param,
+    get_command,
     param_range,
     param_values,
     settings_write_blocked,
@@ -87,7 +87,14 @@ from .program_options import (
     HonProgramOptionEntity,
     option_range,
 )
-from .ref_programs import REF_MY_ZONE_PARAM, active_mode_code, my_zone_codes
+from .ref_programs import (
+    REF_FLAG_TO_PARAM,
+    REF_MY_ZONE_PARAM,
+    STOPPROGRAM,
+    active_mode_code,
+    active_mode_codes,
+    my_zone_codes,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -326,17 +333,35 @@ class HonProgramOptionNumberDescription:
     unit: str | None = None
 
 
-_WASH_GROUP_TYPES = (APPLIANCE_WM, APPLIANCE_WD, APPLIANCE_TD)
-
 # Candidate program-option numbers, capability-gated by the device schema. delayTime is a
-# true range (0..1410 step 30 on the real models); the bounds are read live.
+# true range and every bound is read live: 0..1410 step 30 on the real washers, 0..1410
+# step 5 on the dishwasher of issue #106. That difference is why the dishwasher needs no
+# row of its own here -- nothing in this table encodes a step.
+#
+# `types` is APPLIANCE_PROGRAM_GROUP itself and not a local tuple. There used to be one,
+# `_WASH_GROUP_TYPES`, holding the same laundry types under the name the group constant
+# had; when the dishwasher joined, it would have kept saying "wash" while listing a
+# dishwasher, and it would have been a second list of the same members free to drift
+# from the first. A delayed start is a property of having a programme catalogue, which is
+# exactly what the group now means.
 _PROGRAM_OPTION_NUMBERS: tuple[HonProgramOptionNumberDescription, ...] = (
     HonProgramOptionNumberDescription(
         key="delay_time",
         param="delayTime",
         translation_key="delay_time",
-        types=_WASH_GROUP_TYPES,
+        types=APPLIANCE_PROGRAM_GROUP,
         icon="mdi:timer-outline",
+        unit=UnitOfTime.MINUTES,
+    ),
+    # Main wash time (issue #112), shown by the app as "Washing intensity" in minutes
+    # (`WASHING_TIME`, cluster main, apk2 decomp.txt:994596). Its bounds differ per
+    # programme (5..50 step 5 on the reporter's cottons), and they are read live.
+    HonProgramOptionNumberDescription(
+        key="main_wash_time",
+        param="mainWashTime",
+        translation_key="main_wash_time",
+        types=(APPLIANCE_WM, APPLIANCE_WD),
+        icon="mdi:timer-sand",
         unit=UnitOfTime.MINUTES,
     ),
 )
@@ -593,7 +618,7 @@ async def async_setup_entry(
         # Writable program-option numbers (#35): delayed start etc., capability-gated on
         # the wash group's live startProgram schema.
         opt_created: list[str] = []
-        if app_type in APPLIANCE_WASH_GROUP:
+        if app_type in APPLIANCE_PROGRAM_GROUP:
             for option in _PROGRAM_OPTION_NUMBERS:
                 if app_type not in option.types:
                     continue
@@ -746,10 +771,82 @@ class HonNumber(HonBaseEntity, NumberEntity):
         if self._mode_driven and (
             mode := active_mode_code(self._get_attr)
         ) is not None:
+            # DO WHAT THE APP DOES, not merely what it refuses.
+            #
+            # `disableActivatedDefaultModes` (decomp.txt:2873600-2873723) builds the
+            # four-zero reset FIRST, then tests the four shadow flags in turn and, on the
+            # first one that is not "0", dispatches that reset INSTEAD of the setpoint.
+            # The temperature is applied only on a later interaction, once the modes are
+            # off. Refusing alone reproduced half of that and left the other half to the
+            # user -- who has to find a switch that only exists when `flag_codes` admits
+            # the flag (offered in `startProgram` AND clearable in `stopProgram`). A
+            # shadow reporting a flag the catalogue does not declare therefore locked
+            # every fridge setpoint behind an error naming a control that is not there,
+            # with no way out of Home Assistant at all.
+            #
+            # Sending the reset removes the dead end at its root: the modes the appliance
+            # reports are cleared from the very control the user touched, exactly as in
+            # the app, whether or not a switch exists for them.
+            # Intersected with what THIS appliance declares. The app hard-codes all
+            # four keys because it builds its own body; our dispatcher validates the
+            # patch against the live schema and raises on a parameter `stopProgram` does
+            # not declare -- correctly, and this fridge family varies: HCW58F18EWMP
+            # declares three (no `intelligenceMode`), the H4F306SDH1 upright one.
+            # Clearing everything clearable is the most of the app's behaviour the
+            # appliance will actually accept.
+            #
+            # But the intersection is only safe once the RUNNING modes are inside it.
+            # `stopProgram` declaring `holidayMode` while `quickModeZ1` is the flag that
+            # is actually on would otherwise send `holidayMode=0`, change nothing, and
+            # still answer "the modes were switched off, set it again" -- an instruction
+            # the user cannot carry out, on every retry. So the running set is checked
+            # first and the whole write is refused when the catalogue cannot cover it.
+            stop = get_command(appliance, STOPPROGRAM)
+            stop_params = getattr(stop, "parameters", None) if stop is not None else None
+            stop_params = stop_params if isinstance(stop_params, dict) else {}
+            running = {
+                REF_FLAG_TO_PARAM[code]
+                for code in active_mode_codes(self._get_attr)
+            }
+            if not running.issubset(stop_params):
+                # At least one RUNNING mode has no off switch in this catalogue, so no
+                # message we could send would clear it. Sending the rest anyway is worse
+                # than refusing: the appliance would keep choosing the temperature, and
+                # the "modes were switched off, set it again" answer below would send
+                # the user round the same loop on every retry, forever. Say instead that
+                # this appliance cannot do it remotely, which is the truth.
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key="setpoint_owned_by_mode",
+                )
+            clearable = {
+                flag: "0"
+                for flag in REF_FLAG_TO_PARAM.values()
+                if flag in stop_params
+            }
+            await async_dispatch_patch(
+                self.hass,
+                client,
+                appliance,
+                CommandPatch(
+                    STOPPROGRAM,
+                    clearable,
+                    action="clear_modes_for_setpoint",
+                ),
+            )
+            await self._async_request_command_refresh()
+            # Still an error, because the SETPOINT was not applied and Home Assistant
+            # must not leave the slider sitting on a value the appliance never took.
+            # The message says what happened and what to do, instead of naming a switch.
+            _LOGGER.info(
+                "Number: cleared the active fridge modes before the setpoint "
+                "(mode=%s) id=%s",
+                mode,
+                redact_id(self._appliance_id),
+            )
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
-                translation_key="setpoint_owned_by_mode",
-                translation_placeholders={"mode": mode},
+                translation_key="setpoint_cleared_modes",
             )
         # Enum setpoint: reject a value outside the discrete set up front (clear message,
         # no pointless cloud round-trip) instead of letting the cloud enum setter raise an
@@ -1014,15 +1111,16 @@ class HonProgramOptionNumber(HonProgramOptionEntity, NumberEntity):
 
     @property
     def _live_range(self) -> tuple[float, float, float]:
-        # Read live min/max/step from the ACTIVE startProgram command first, so the range
-        # tracks the SELECTED program (the cached _option_param is the merged superset across
-        # categories, which would validate too permissively after a program swap -- PR #38).
-        # Both are cheap single-object reads (no available_settings). Fall back to the cached
-        # merged param, then to the static fallback range.
-        active = self._active_option_param()
-        rng = option_range(active) if active is not None else None
-        if rng is None and self._option_param is not None:
-            rng = option_range(self._option_param)
+        # Read live min/max/step from the SELECTED program's category, so the range really
+        # tracks the program the user picked (the cached _option_param is the merged superset
+        # across categories, which would validate too permissively -- PR #38). Reading the
+        # ACTIVE command instead, as this did until now, tracked the last STARTED program:
+        # the select buffers its choice and swaps no category, so on a machine idle after a
+        # cycle the bounds offered were the finished program's (issue #98, verified in the
+        # 2026-09-08 debug log: programName='rapid_30_min' on all 7 polls while the pending
+        # program moved through four others). _selected_option_param walks
+        # category -> active -> merged and is a cheap single-object read at each step.
+        rng = option_range(self._selected_option_param())
         return rng or self._fallback_range
 
     @property
@@ -1036,6 +1134,19 @@ class HonProgramOptionNumber(HonProgramOptionEntity, NumberEntity):
     @property
     def native_step(self) -> float:
         return self._live_range[2]
+
+    def _renderable(self, raw) -> bool:
+        # Same bounds and the same 1e-6 grid tolerance `async_set_native_value` enforces:
+        # a prescription this box could not accept from the user must not be shown as its
+        # value either.
+        try:
+            value = float(raw)
+        except (ValueError, TypeError):
+            return False
+        lo, hi, step = self._live_range
+        if not lo <= value <= hi or step <= 0:
+            return False
+        return abs((value - lo) / step - round((value - lo) / step)) < 1e-6
 
     @property
     def native_value(self) -> float | None:

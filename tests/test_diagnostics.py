@@ -17,8 +17,11 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import base64
+import binascii
 import dataclasses
 import importlib
+import inspect
 import json
 import sys
 import types
@@ -38,6 +41,24 @@ def _mod(name: str) -> types.ModuleType:
         module = types.ModuleType(name)
         sys.modules[name] = module
     return module
+
+
+class _DiagnosticStore:
+    """Minimal HA Store used by config-entry removal tests."""
+
+    removals: list[str] = []
+
+    def __init__(self, hass, version, key, *, private: bool = False) -> None:
+        self._key = key
+
+    async def async_load(self):
+        return None
+
+    async def async_save(self, data) -> None:
+        return None
+
+    async def async_remove(self) -> None:
+        type(self).removals.append(self._key)
 
 
 def _install_stubs() -> None:
@@ -78,6 +99,8 @@ def _install_stubs() -> None:
     uc.CoordinatorEntity = getattr(uc, "CoordinatorEntity", CoordinatorEntity)
     uc.DataUpdateCoordinator = getattr(uc, "DataUpdateCoordinator", type("DataUpdateCoordinator", (), {}))
     uc.UpdateFailed = getattr(uc, "UpdateFailed", type("UpdateFailed", (Exception,), {}))
+    storage = _mod("homeassistant.helpers.storage")
+    storage.Store = _DiagnosticStore
 
     const = _mod("homeassistant.const")
     for unit_cls in ("UnitOfTemperature", "UnitOfEnergy", "UnitOfTime", "UnitOfVolume", "UnitOfMass"):
@@ -182,6 +205,7 @@ def _install_stubs() -> None:
     helpers.entity_platform = ep
     helpers.entity_registry = er
     helpers.update_coordinator = uc
+    helpers.storage = storage
     components.sensor = sensor_mod
     components.binary_sensor = binary_mod
     components.number = number_mod
@@ -232,9 +256,21 @@ class Opaque:
         return "opaque-str"
 
 
+_UNSET = object()
+
+
 class FakeParam:
-    def __init__(self, value=None, values=None, typology=None, category=None, mandatory=None, rng=None):
+    def __init__(self, value=None, values=None, typology=None, category=None, mandatory=None,
+                 rng=None, schema=_UNSET):
         self.value = value
+        # Duck-types `HonParameter.schema_value`: what the SCHEMA prescribes, which the
+        # engine keeps separate from the mutable `value`. DEFAULTS to `value`, because that
+        # is the well-formed case the real engine produces -- a node that declares a
+        # default has both, equal, until something writes to the parameter. The two shapes
+        # that matter are then stated explicitly: `schema=<other>` for a parameter an
+        # earlier cycle moved, and `schema=None` for a descriptor-only node the schema
+        # says nothing about.
+        self.schema_value = value if schema is _UNSET else schema
         self.typology = typology
         self.category = category
         self.mandatory = mandatory
@@ -436,6 +472,21 @@ class DiagnosticsValuesTest(unittest.TestCase):
         self.assertEqual((schema["min"], schema["max"], schema["step"]), (0, 1400, 100))
         self.assertNotIn("enum", schema)
         self.assertNotIn("values", schema)
+
+    def test_a_fixed_value_moved_off_its_schema_shows_both(self):
+        # Issue #115: the dump showed the vac programme with machMode "2" as its only
+        # `enum`, while its schema fixes "4", and nothing told the two apart.
+        moved = FakeParam(value="2", values=["2"], typology="fixed", schema="4")
+        schema = diagnostics._param_schema(moved)
+        self.assertEqual(("2", "4"), (schema["value"], schema["schema_value"]))
+        for kept in (
+            FakeParam(value="4", values=["4"], typology="fixed"),
+            FakeParam(value=65.0, values=["65.0"], typology="fixed", schema="65"),
+            # Only a fixed value is worth flagging: an enum or a range moves by design.
+            FakeParam(value="1", values=["0", "1"], typology="enum", schema="0"),
+        ):
+            with self.subTest(value=kept.value, typology=kept.typology):
+                self.assertNotIn("schema_value", diagnostics._param_schema(kept))
 
     def test_a_small_range_carries_the_values_it_materialises(self):
         """min/max/step cannot answer why a 0/1 control is missing: param_range
@@ -701,7 +752,7 @@ class CommandHistoryTest(unittest.TestCase):
             "id1",
             {"appliance": appliance, "type": "HW", "attributes": {}, "statistics": {}},
         )
-        entry = block["command_history"][0]
+        entry = block["command_envelopes"][0]
         self.assertNotIn("device", entry)
         self.assertNotIn("macAddress", entry)
         # transactionId embeds the full MAC, so it must not survive either.
@@ -856,6 +907,8 @@ class DiagnosticsRedactionTest(unittest.TestCase):
         "password", "token", "access_token", "refresh_token",
         "authorization", "secret",
         "transactionid", "transaction_id", "mobileid", "mobile_id",
+        # The table keys of the `/history` rows printed by `command_history` (#112).
+        "pk", "sk", "sk_secondary",
     )
 
     def test_credential_key_names_are_redacted_anywhere_they_appear(self):
@@ -1134,6 +1187,7 @@ class AccountDeviceDiagnosticsTest(unittest.TestCase):
                 "platforms",
                 "last_poll",
                 "last_fetch",
+                "command_catalog",
                 "appliances",
             ],
             list(result),
@@ -2720,7 +2774,10 @@ class LastFetchDiagnosticsTest(unittest.TestCase):
         # family of question ("what did the cloud give us") and a reader who found
         # `last_poll` must fall over this one without being told it exists.
         result = self._dump(_FetchClient({"outcome": "ok", "count": 0}))
-        self.assertEqual(["last_poll", "last_fetch", "appliances"], list(result)[-3:])
+        self.assertEqual(
+            ["last_poll", "last_fetch", "command_catalog", "appliances"],
+            list(result)[-4:],
+        )
         # And it did not take over the first key, which `generated_at` owns.
         self.assertEqual("generated_at", next(iter(result)))
 
@@ -2779,6 +2836,262 @@ class LastFetchDiagnosticsTest(unittest.TestCase):
         self.assertEqual(2, len(result["appliances"]))
         self.assertIn("generated_at", result)
         self.assertIn("platforms", result)
+
+
+class _CatalogHass(FakeHass):
+    """A HA-loop double that makes executor-boundary violations observable."""
+
+    def __init__(self) -> None:
+        super().__init__(FakeCoordinator({}))
+        self.executor_calls = 0
+        self.in_executor_job = False
+
+    async def async_add_executor_job(self, target, *args):
+        self.executor_calls += 1
+        self.in_executor_job = True
+        try:
+            return target(*args)
+        finally:
+            self.in_executor_job = False
+
+
+class _CatalogClient(_FetchClient):
+    """Return a census only while diagnostics uses HA's executor boundary."""
+
+    def __init__(self, hass: _CatalogHass, census) -> None:
+        super().__init__()
+        self._hass = hass
+        self._census = census
+
+    def command_catalog_census(self):
+        if not self._hass.in_executor_job:
+            raise AssertionError("command catalog census bypassed the executor")
+        if isinstance(self._census, BaseException):
+            raise self._census
+        return self._census
+
+
+class CommandCatalogDiagnosticsTest(unittest.TestCase):
+    """Catalog health is useful without trusting any producer-owned value."""
+
+    def _dump(self, census):
+        hass = _CatalogHass()
+        hass.data[DOMAIN]["e1"]["client"] = _CatalogClient(hass, census)
+        result = _run(
+            diagnostics.async_get_config_entry_diagnostics(hass, FakeEntry())
+        )
+        return result, hass
+
+    @staticmethod
+    def _healthy_row() -> dict:
+        return {
+            "status": 200,
+            "sections": {
+                "appliance_model": True,
+                "settings": True,
+                "set_parameters": True,
+                "start_program": False,
+                "stop_program": False,
+            },
+            "source": "cache",
+            "failure": "semantic",
+            "live_outcome": "empty_payload",
+            "code": "ADDHON-240",
+            "raw_entries": 0,
+            "parsed_commands": 2,
+            "cache_age_s": 17,
+            "digest": "0123456789ab",
+            "favourites": "raised",
+            "history": "empty",
+            "request": {
+                "firmware": True,
+                "firmware_version": True,
+                "series": True,
+                "series_version": True,
+                "language": True,
+            },
+        }
+
+    def test_a_recorded_census_has_the_literal_public_shape(self) -> None:
+        producer_row = self._healthy_row()
+        producer_row["private_model"] = "H4F306SDH1"
+        result, hass = self._dump([producer_row])
+        self.assertEqual(
+            {
+                "state": "recorded",
+                "rows": [
+                    {
+                        # The shape of what came back: a 200 carrying a model and
+                        # settings but NO startProgram is a different vendor fault from
+                        # an empty body, and both reach a reporter as the same
+                        # controlless appliance without this pair.
+                        "status": 200,
+                        "sections": {
+                            "appliance_model": True,
+                            "settings": True,
+                            "set_parameters": True,
+                            "start_program": False,
+                            "stop_program": False,
+                        },
+                        "source": "cache",
+                        "failure": "semantic",
+                        "live_outcome": "empty_payload",
+                        "code": "ADDHON-240",
+                        "raw_entries": 0,
+                        "parsed_commands": 2,
+                        "cache_age_s": 17,
+                        "digest": "0123456789ab",
+                        "favourites": "raised",
+                        "history": "empty",
+                        "request": {
+                            "firmware": True,
+                            "firmware_version": True,
+                            "series": True,
+                            "series_version": True,
+                            "language": True,
+                        },
+                    }
+                ],
+            },
+            result["command_catalog"],
+        )
+        self.assertEqual(1, hass.executor_calls)
+        self.assertNotIn("H4F306SDH1", json.dumps(result["command_catalog"]))
+
+    def test_every_empty_or_unreadable_state_has_the_same_top_level_keys(self) -> None:
+        absent = _CatalogHass()
+        client_absent = _run(
+            diagnostics.async_get_config_entry_diagnostics(absent, FakeEntry())
+        )["command_catalog"]
+
+        missing_reader = _CatalogHass()
+        missing_reader.data[DOMAIN]["e1"]["client"] = _FetchClient()
+        never_ran_missing = _run(
+            diagnostics.async_get_config_entry_diagnostics(
+                missing_reader, FakeEntry()
+            )
+        )["command_catalog"]
+
+        never_ran_empty, _ = self._dump([])
+        unreadable_shape, _ = self._dump("AA:BB:CC:DD:EE:FF")
+        unreadable_raise, _ = self._dump(
+            RuntimeError("catalog for user@example.com is unreadable")
+        )
+
+        cases = {
+            "client_absent": client_absent,
+            "never_ran_missing": never_ran_missing,
+            "never_ran_empty": never_ran_empty["command_catalog"],
+            "unreadable_shape": unreadable_shape["command_catalog"],
+            "unreadable_raise": unreadable_raise["command_catalog"],
+        }
+        expected_states = {
+            "client_absent": "client_absent",
+            "never_ran_missing": "never_ran",
+            "never_ran_empty": "never_ran",
+            "unreadable_shape": "unreadable",
+            "unreadable_raise": "unreadable",
+        }
+        for name, block in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual({"state", "rows"}, set(block))
+                self.assertEqual(expected_states[name], block["state"])
+                self.assertEqual([], block["rows"])
+
+    def test_hostile_rows_are_rebuilt_from_allowlisted_literals(self) -> None:
+        class Sneaky(str):
+            def __eq__(self, other):
+                return other == "ok" or str.__eq__(self, other)
+
+            def __hash__(self):
+                return hash("ok")
+
+        row = {
+            # A status outside the HTTP range, and a sections mapping carrying an extra
+            # producer-chosen key beside a truthy real one.
+            "status": 1_000_001,
+            "sections": {
+                "start_program": 1,
+                "settings": True,
+                "raw_mac": "AA:BB:CC:DD:EE:FF",
+            },
+            "source": "Kitchen Freezer",
+            "failure": "user@example.com",
+            "live_outcome": Sneaky("AA:BB:CC:DD:EE:FF"),
+            "code": "MODEL-H4F306SDH1",
+            "raw_entries": -1,
+            "parsed_commands": 1_000_001,
+            "cache_age_s": True,
+            "digest": "0123456789ab-AA:BB:CC:DD:EE:FF",
+            "favourites": "favorite-for-user@example.com",
+            "history": "serial-PLAINTEXT",
+            "request": {
+                "firmware": True,
+                "firmware_version": False,
+                "series": 1,
+                "series_version": "true",
+                "language": "it",
+                "raw_mac": "AA:BB:CC:DD:EE:FF",
+            },
+            "model": "H4F306SDH1",
+        }
+        result, _ = self._dump([row])
+        self.assertEqual(
+            {
+                "state": "recorded",
+                "rows": [
+                    {
+                        "status": None,
+                        "sections": {
+                            # Absent keys stay None -- "not reported" is not the same
+                            # claim as "reported absent", and only the repository (which
+                            # writes over its own allowlist) may turn one into the other.
+                            "appliance_model": None,
+                            "settings": True,
+                            # A truthy int is not a bool and is refused like any other
+                            # value outside the closed type.
+                            "start_program": None,
+                            "set_parameters": None,
+                            "stop_program": None,
+                        },
+                        "source": "other",
+                        "failure": "other",
+                        "live_outcome": "other",
+                        "code": None,
+                        "raw_entries": None,
+                        "parsed_commands": None,
+                        "cache_age_s": None,
+                        "digest": None,
+                        "favourites": "other",
+                        "history": "other",
+                        "request": {
+                            "firmware": True,
+                            "firmware_version": False,
+                            "series": None,
+                            "series_version": None,
+                            "language": None,
+                        },
+                    }
+                ],
+            },
+            result["command_catalog"],
+        )
+        blob = json.dumps(result["command_catalog"])
+        for private in (
+            "Kitchen Freezer",
+            "user@example.com",
+            "AA:BB:CC:DD:EE:FF",
+            "H4F306SDH1",
+            "PLAINTEXT",
+            "favorite-for",
+        ):
+            self.assertNotIn(private, blob)
+
+    def test_only_the_first_fifty_mapping_rows_are_emitted(self) -> None:
+        census = ["not-a-row"] * 10 + [self._healthy_row() for _ in range(60)]
+        result, _ = self._dump(census)
+        self.assertEqual(50, len(result["command_catalog"]["rows"]))
+        self.assertEqual(50, diagnostics._CATALOG_MAX_ROWS)
 
 
 # --- Task 10: air purifier coverage and passive future-capability capture -----
@@ -4088,6 +4401,44 @@ class HobDerivedCoverageTest(unittest.TestCase):
         self.assertNotIn("sensor.remaining_time_zone1", sources)
 
 
+class HeatPumpStateCoverageTest(unittest.TestCase):
+    """The HW state sensor (#113) reads attributes no description table names."""
+
+    # Every attribute the reporter's HP110M8-9 published that an HW entity reads.
+    READ = (
+        "temp", "tempSel", "remainingWaterLevel", "machMode", "errors",
+        "onOffStatus", "sterilizationCurrentStatus", "offPeakPeriodScheme",
+        "opp1EcoDays", "opp1EcoStartTime1", "opp2EcoEndTime3",
+        "compressorHeatingCurrentStatus", "electricHeatingCurrentStatus",
+        "boostStatus",
+    )
+
+    def test_every_attribute_it_reads_is_mapped(self) -> None:
+        mapped_attrs, _params, _sources, _ = diagnostics._mapped_sets("HW")
+        for name in self.READ:
+            self.assertIn(name, mapped_attrs, name)
+
+    def test_the_source_row_names_the_eco_windows(self) -> None:
+        _attrs, _params, sources, _ = diagnostics._mapped_sets("HW")
+        row = sources["sensor.heat_pump_state"]
+        self.assertIn("opp2EcoStartTime1", row["read"])
+        self.assertIn("opp1EcoDays", row["read"])
+        self.assertNotIn("write", row)
+
+    def test_another_type_did_not_inherit_it(self) -> None:
+        mapped_attrs, _params, sources, _ = diagnostics._mapped_sets("WH")
+        self.assertNotIn("opp1EcoDays", mapped_attrs)
+        self.assertNotIn("sensor.heat_pump_state", sources)
+
+    def test_the_controls_name_what_they_write(self) -> None:
+        _attrs, params, sources, _ = diagnostics._mapped_sets("HW")
+        heater = sources["water_heater.water_heater"]
+        self.assertEqual(set(heater["write"]), {"onOffStatus", "tempSel", "boostStatus", "machMode"})
+        self.assertEqual(sources["switch.boost_switch"]["write"], ["boostStatus"])
+        for name in ("onOffStatus", "tempSel", "boostStatus", "machMode"):
+            self.assertIn(name, params)
+
+
 class CoverageExpectedAbsentTest(unittest.TestCase):
     """The mirror axis: what this code maps and the device does not have."""
 
@@ -5260,8 +5611,14 @@ class EntitySourceDriftGuardTest(unittest.TestCase):
             # which is the My Zone select's one read name plus the four fridge mode
             # switches' four read and four write names; 573 once the fourth fridge door
             # joined the cooling table (discussion #94). One name and not three: the
-            # sweep walks REF, and FR/FRE are not in its type list.
-            573,
+            # sweep walks REF, and FR/FRE are not in its type list. 609 with issue #112:
+            # six washer option rows (Keep Fresh extended to WM/WD, night_wash,
+            # silent_mode, soak_prewash, rinse_iterations, main_wash_time), each three
+            # names (the parameter, its startProgram. read, the write) on WM and on WD.
+            # 621 with the quick wash and intensive switches (#112): two rows, same shape.
+            # 623 with the Keep Fresh phase binary (#112): one read name,
+            # `freshAirStatus`, on WM and on WD.
+            623,
             seen,
             f"the sweep changed to {seen} names; re-measure and update this number "
             f"deliberately, naming what joined or left it",
@@ -5403,7 +5760,7 @@ class EntitySourceDriftGuardTest(unittest.TestCase):
         # reader can never see, and a row whose domain is not a real platform
         # would never join with `by_domain`.
         domains = {"sensor", "binary_sensor", "number", "select", "switch",
-                   "button", "climate", "fan"}
+                   "button", "climate", "fan", "water_heater"}
         for entry in diagnostics._CUSTOM_ENTITY_SOURCES:
             domain, _dot, suffix = entry["tag"].partition(".")
             self.assertIn(domain, domains, entry["tag"])
@@ -5986,8 +6343,10 @@ class AttributeTimestampTest(unittest.TestCase):
         self.assertEqual(
             keys.index("attributes") + 1, keys.index("attributes_last_update")
         )
+        # Followed by the sections that say where those values came from; the full
+        # sequence down to `commands` is pinned in StatisticsSectionTest.
         self.assertEqual(
-            keys.index("attributes_last_update") + 1, keys.index("commands")
+            keys.index("attributes_last_update") + 1, keys.index("statistics")
         )
 
     def test_every_shadow_parameter_gets_a_row(self):
@@ -7701,8 +8060,10 @@ class SetupFailureRecordTest(unittest.TestCase):
         # to decide the global debug services can go.
         init = _addhon_init()
         hass = self._hass_with_record(self._record())
+        _DiagnosticStore.removals = []
         _run(init.async_remove_entry(hass, FakeEntry()))
         self.assertNotIn("e1", hass.data[DOMAIN])
+        self.assertEqual(["addhon_command_catalog_e1"], _DiagnosticStore.removals)
 
     def test_both_failure_branches_record_before_closing_the_client(self) -> None:
         # Source-level, because async_setup_entry is not behaviourally testable in this
@@ -7968,6 +8329,2328 @@ class SetupFailureRecordTest(unittest.TestCase):
         self.assertEqual({}, block["degraded"])
         self.assertNotIn("3C:71", json.dumps(block))
         self.assertNotIn("example.com", json.dumps(block))
+
+
+class ProgramOptionMatrixTest(unittest.TestCase):
+    """`program_options`: which options each PROGRAM supports (issue #98).
+
+    `commands` above prints the ACTIVE category only -- one program out of the ~90 a washer
+    carries -- so before this section a dump could not answer "does the delicate cycle offer
+    a prewash", which is exactly what #98 asks for.
+    """
+
+    class _StartProgram:
+        """Duck-types `HonCommand` for a program-bearing command."""
+
+        def __init__(self, categories, active):
+            self.categories = categories
+            self._active = active
+
+        @property
+        def parameters(self):
+            return self.categories[self._active].parameters
+
+    def _matrix(self, categories, active="cotton"):
+        appliance = FakeAppliance(
+            commands={"startProgram": self._StartProgram(categories, active)}
+        )
+        return diagnostics._program_option_matrix(appliance)
+
+    def _catalogue(self):
+        return {
+            "cotton": FakeCommand({
+                "spinSpeed": FakeParam(value="1000", typology="enum", values=["0", "800", "1000"]),
+                "prewash": FakeParam(value="0", typology="enum", values=["0", "1"]),
+                "temp": FakeParam(value="40", typology="fixed", values=["40"]),
+            }),
+            # The delicate cycle has NO prewash at all and pins the temperature -- the exact
+            # shape of the real HW80 schema (diagnostics/live-2026-06-22/device-WM.json,
+            # whose active category carries no prewash/acquaplus/extraRinse*).
+            "delicate": FakeCommand({
+                "spinSpeed": FakeParam(value="400", typology="enum", values=["0", "400"]),
+                "temp": FakeParam(value="30", typology="fixed", values=["30"]),
+            }),
+        }
+
+    def test_absent_fixed_and_settable_are_reported_per_program(self) -> None:
+        matrix = self._matrix(self._catalogue())
+
+        self.assertEqual("startProgram", matrix["command"])
+        self.assertEqual(2, matrix["categories_total"])
+        self.assertEqual(["prewash", "spinSpeed", "temp"], matrix["union_params"])
+
+        # `settable` carries the DEFAULT this program starts the option at, which is the
+        # half issue #98 actually asks for -- knowing an option is available says nothing
+        # about what the program would set it to.
+        self.assertEqual(
+            {
+                "settable": {"prewash": "0", "spinSpeed": "1000"},
+                "fixed": {"temp": "40"},
+            },
+            matrix["per_program"]["cotton"],
+        )
+        # The delicate cycle: prewash does not exist for it, temp is dictated at 30.
+        self.assertEqual(
+            {
+                "settable": {"spinSpeed": "400"},
+                "fixed": {"temp": "30"},
+                "absent": ["prewash"],
+            },
+            matrix["per_program"]["delicate"],
+        )
+
+    def test_the_prescribed_value_is_the_schema_not_the_live_one(self) -> None:
+        # A dump taken after a cycle must not report the user's own past choice as the
+        # program's prescription: the Start path writes buffered options into the selected
+        # category's parameters and never undoes them on success. Mutation-proof: reading
+        # `value` reports "1400" for a program whose schema says "400".
+        categories = {
+            "cotton": FakeCommand({
+                "spinSpeed": FakeParam(value="1400", typology="enum",
+                                       values=["0", "400", "1400"], schema="400"),
+                "temp": FakeParam(value="60", typology="fixed", values=["60"], schema="40"),
+            }),
+        }
+        matrix = self._matrix(categories)
+        self.assertEqual(
+            {"settable": {"spinSpeed": "400"}, "fixed": {"temp": "40"}},
+            matrix["per_program"]["cotton"],
+        )
+
+    def test_a_parameter_the_schema_says_nothing_about_is_reported_as_null(self) -> None:
+        # A pure descriptor -- it lists `enumValues` so a client can render a control and
+        # states no value -- prescribes nothing. The engine fabricates a "0" to keep reads
+        # non-None, but that "0" is not even among the parameter's own values and
+        # `_send_parameters` deliberately never transmits it (it filters the ancillary group
+        # on `declares_value`). Printing it would assert a starting value the program never
+        # stated. The shape is real: 20 such nodes in apk/dump/ac_live/commands_raw.json,
+        # one in every AC startProgram category. Mutation-proof: falling back to
+        # `param.value` reports "0" here.
+        categories = {
+            "cotton": FakeCommand({
+                "spinSpeed": FakeParam(value="0", typology="enum", values=["2", "4", "5"],
+                                       schema=None),
+            }),
+        }
+        matrix = self._matrix(categories)
+        self.assertEqual({"settable": {"spinSpeed": None}}, matrix["per_program"]["cotton"])
+
+    def test_a_favourite_is_never_named_and_never_widens_the_union(self) -> None:
+        # A favourite is keyed by text the USER typed and carries the engine's own
+        # `favourite` marker parameter. Neither may reach a file destined for a public
+        # issue tracker. Mutation-proof: dropping the ref_programs filter puts
+        # "Il mio programma" in `per_program`, and taking the union from
+        # `command.setting_keys` puts "favourite" in `union_params`.
+        categories = self._catalogue()
+        categories["Il mio programma"] = FakeCommand({
+            "favourite": FakeParam(value="1", typology="fixed", values=["1"]),
+            "spinSpeed": FakeParam(value="1000", typology="enum", values=["0", "1000"]),
+        })
+        matrix = self._matrix(categories)
+
+        self.assertNotIn("Il mio programma", matrix["per_program"])
+        self.assertNotIn("favourite", matrix["union_params"])
+        self.assertEqual({"cotton", "delicate"}, set(matrix["per_program"]))
+        # `categories_total` still counts it, so the withholding is visible rather than
+        # looking like an appliance with fewer programs.
+        self.assertEqual(3, matrix["categories_total"])
+
+    def test_the_synthetic_placeholder_is_not_a_program(self) -> None:
+        # `HonCommand.categories` answers `{"_": self}` for a category-less command; a bare
+        # "_" must never be printed as a program name.
+        params = {"spinSpeed": FakeParam(value="1000", typology="enum", values=["0", "1000"])}
+        matrix = self._matrix({"_": FakeCommand(params)}, active="_")
+        self.assertEqual({}, matrix)
+
+    def test_a_programs_rule_targets_are_reported(self) -> None:
+        # Which parameters a program's rules can WRITE. Without it the section states a
+        # prescription the cascade may overrule at Start, and a reader cannot tell the two
+        # apart: the rule body itself is not printable here (it is a nested dict, and
+        # `schema_value` answers `null` for it, which is also what an empty node answers).
+        # Real and reachable: on the HW80 and the HD100 dumped on 2026-09-11, 8 washer
+        # programs and 1 dryer program carry a `programRules` node.
+        catalogue = self._catalogue()
+        catalogue["delicate"].rule_targets = {"spinSpeed"}
+
+        matrix = self._matrix(catalogue)
+
+        self.assertEqual(["spinSpeed"], matrix["per_program"]["delicate"]["rule_targets"])
+
+    def test_a_program_without_rules_reports_no_targets(self) -> None:
+        # Absent, not an empty list: every program of a rule-less appliance would otherwise
+        # carry a key that says nothing, in a section kept small on purpose.
+        matrix = self._matrix(self._catalogue())
+
+        self.assertNotIn("rule_targets", matrix["per_program"]["cotton"])
+
+    def _with_rules(self, node):
+        catalogue = self._catalogue()
+        rules = FakeParam(value=None, typology="fixed", schema=None)
+        rules.schema_node = node
+        catalogue["delicate"].parameters["programRules"] = rules
+        return self._matrix(catalogue)["per_program"]["delicate"]
+
+    def test_the_rule_node_shape_is_reported(self) -> None:
+        # Issue #112: `rule_targets` is the engine's reading, and the engine reads
+        # `enumValues` only when the node has no `fixedValue` (commands.py), so a stain map
+        # there was invisible. The node's own keys and both branches' targets say which.
+        row = self._with_rules({
+            "category": "rule", "typology": "fixed", "mandatory": 0,
+            "fixedValue": {
+                "delayStatus": {"nightWashStatus": {"1": {"typology": "fixed", "fixedValue": "0"}}},
+                "dryLevel": {"dryOption": {"0": {"typology": "fixed", "fixedValue": "0"}}},
+            },
+        })
+
+        self.assertEqual(
+            {
+                "keys": ["category", "fixedValue", "mandatory", "typology"],
+                "fixedValue": ["delayStatus", "dryLevel"],
+            },
+            row["rules"],
+        )
+
+    def test_the_stain_rules_the_app_reads_are_reported(self) -> None:
+        # What `checkStainConditions` reads (apk2 decomp.txt:1390611): the name -> code maps
+        # in enumValues.stainType, and temp/addWashDefaultTime keyed by stainType from the
+        # `fixedValue` branch when the node has one.
+        row = self._with_rules({
+            "category": "rule", "typology": "fixed",
+            "fixedValue": {
+                "temp": {"stainType": {"1|2": "40", "3": {"typology": "fixed", "fixedValue": "60"}}},
+                "addWashDefaultTime": {"stainType": {"1|2|3": "10"}},
+            },
+            "enumValues": {
+                "stainType": {"native": {"wine": "1", "grass": "2"}, "extended": {"butter": "27"}},
+                "temp": {"stainType": {"1": "90"}},
+            },
+        })
+
+        self.assertEqual(["stainType", "temp"], row["rules"]["enumValues"])
+        self.assertEqual(
+            {
+                "native": {"grass": "2", "wine": "1"},
+                "extended": {"butter": "27"},
+                "temp": {"1|2": "40", "3": {"fixedValue": "60", "typology": "fixed"}},
+                "addWashDefaultTime": {"1|2|3": "10"},
+            },
+            row["rules"]["stain"],
+        )
+
+    def test_stain_temperatures_come_from_enum_values_without_a_fixed_value(self) -> None:
+        # The app's own branch choice: `'fixedValue' in programRules ? fixedValue : enumValues`.
+        row = self._with_rules({
+            "category": "rule", "typology": "enum",
+            "enumValues": {"temp": {"stainType": {"1": "90"}}},
+        })
+
+        self.assertEqual({"temp": {"1": "90"}}, row["rules"]["stain"])
+
+    def test_no_stain_entry_without_stain_rules(self) -> None:
+        row = self._with_rules({"category": "rule", "fixedValue": {"dryLevel": {}}})
+
+        self.assertNotIn("stain", row["rules"])
+
+    def test_a_long_stain_map_is_cut_and_says_so(self) -> None:
+        native = {f"stain{i:03d}": str(i) for i in range(100)}
+        row = self._with_rules({"category": "rule", "enumValues": {"stainType": {"native": native}}})
+
+        stain = row["rules"]["stain"]
+        self.assertEqual(diagnostics._PROGRAM_RULES_MAX_ENTRIES, len(stain["native"]))
+        self.assertEqual(["native"], stain["truncated"])
+
+    def test_long_stain_condition_keys_print_whole_and_apart(self) -> None:
+        # PR #120 review (coderabbitai): keys were cut at 64 characters BEFORE going into
+        # the dict, silently. The list of all 26 stain codes is 68 characters and 1..25 is
+        # 65 with the same 64-character prefix, so one rule overwrote the other.
+        every = "|".join(str(code) for code in range(1, 27))
+        but_last = "|".join(str(code) for code in range(1, 26))
+        row = self._with_rules({
+            "category": "rule",
+            "fixedValue": {"temp": {"stainType": {every: "40", but_last: "30"}}},
+        })
+
+        self.assertEqual({every: "40", but_last: "30"}, row["rules"]["stain"]["temp"])
+        self.assertNotIn("truncated", row["rules"]["stain"])
+
+    def test_a_key_past_the_bound_is_cut_and_says_so(self) -> None:
+        long_key = "1|" * 200
+        row = self._with_rules({
+            "category": "rule",
+            "fixedValue": {"temp": {"stainType": {long_key + "a": "40", long_key + "b": "30"}}},
+        })
+
+        stain = row["rules"]["stain"]
+        self.assertEqual(
+            {long_key[: diagnostics._RULE_KEY_MAX_CHARS]: "40"}, stain["temp"],
+            "two keys that print alike: the first stays, nothing is overwritten",
+        )
+        self.assertEqual(["temp"], stain["truncated"])
+
+    def test_a_leaf_map_is_bounded_sorted_and_says_so(self) -> None:
+        # PR #120 review (greptile, coderabbitai): a nested leaf had no entry bound and
+        # kept the cloud's order.
+        leaf = {f"k{i:03d}": str(i) for i in reversed(range(100))}
+        row = self._with_rules({
+            "category": "rule", "fixedValue": {"temp": {"stainType": {"1": leaf}}},
+        })
+
+        printed = row["rules"]["stain"]["temp"]["1"]
+        self.assertEqual(diagnostics._PROGRAM_RULES_MAX_ENTRIES, len(printed))
+        self.assertEqual(sorted(printed), list(printed))
+        self.assertEqual("k000", next(iter(printed)))
+        self.assertEqual(["temp"], row["rules"]["stain"]["truncated"])
+
+    def test_a_leaf_nested_deeper_is_left_out_and_says_so(self) -> None:
+        row = self._with_rules({
+            "category": "rule",
+            "fixedValue": {"temp": {"stainType": {"1": {"fixedValue": "40", "deep": {"x": "1"}}}}},
+        })
+
+        stain = row["rules"]["stain"]
+        self.assertEqual({"1": {"fixedValue": "40"}}, stain["temp"])
+        self.assertEqual(["temp"], stain["truncated"])
+
+    def test_an_empty_rule_value_is_printed_not_dropped(self) -> None:
+        # `""` is a real schema value (the dryLevel sentinel), not a lost one.
+        row = self._with_rules({
+            "category": "rule",
+            "fixedValue": {"temp": {"stainType": {"1": {"typology": "fixed", "fixedValue": ""}}}},
+        })
+
+        stain = row["rules"]["stain"]
+        self.assertEqual({"1": {"typology": "fixed", "fixedValue": ""}}, stain["temp"])
+        self.assertNotIn("truncated", stain)
+
+    def test_the_node_keys_and_targets_are_bounded_and_say_so(self) -> None:
+        many = {f"target{i:03d}": {} for i in range(100)}
+        row = self._with_rules({"category": "rule", "fixedValue": many, **many})
+
+        rules = row["rules"]
+        self.assertEqual(diagnostics._PROGRAM_RULES_MAX_ENTRIES, len(rules["keys"]))
+        self.assertEqual(diagnostics._PROGRAM_RULES_MAX_ENTRIES, len(rules["fixedValue"]))
+        self.assertEqual(["keys", "fixedValue"], rules["truncated"])
+
+    def test_a_program_without_a_rule_node_reports_no_rules(self) -> None:
+        matrix = self._matrix(self._catalogue())
+
+        self.assertNotIn("rules", matrix["per_program"]["delicate"])
+
+    def test_a_sentinel_only_parameter_is_not_called_settable(self) -> None:
+        # PR #103 review (coderabbitai): the entity gate ignores DRY_LEVEL_SENTINELS, so a
+        # dryLevel offering only ("", "0", "11") creates NO control. Reporting it as settable
+        # broke the one property this section promises -- that its verdict is the gate's.
+        # Mutation-proof: calling is_settable_option without the drops puts dryLevel in
+        # `settable` for the sentinel category.
+        categories = {
+            "cotton": FakeCommand({
+                "dryLevel": FakeParam(value="12", typology="enum", values=["12", "13", "14"]),
+            }),
+            "sentinel_only": FakeCommand({
+                "dryLevel": FakeParam(value="0", typology="enum", values=["0", "11"]),
+            }),
+        }
+        matrix = self._matrix(categories)
+
+        self.assertEqual(
+            {"settable": {"dryLevel": "12"}}, matrix["per_program"]["cotton"]
+        )
+        self.assertEqual(
+            {"fixed": {"dryLevel": "0"}}, matrix["per_program"]["sentinel_only"]
+        )
+
+    def test_the_drops_come_from_the_real_description_tables(self) -> None:
+        # Not a re-declared constant: the map is read off the shipped descriptions, so a
+        # description that gains a `drop` is honoured with no change to diagnostics.py.
+        from custom_components.addhon.const import DRY_LEVEL_SENTINELS
+
+        drops = diagnostics._option_drops()
+        self.assertIn("dryLevel", drops)
+        self.assertEqual(set(DRY_LEVEL_SENTINELS), set(drops["dryLevel"]))
+        # Only the parameters that really declare sentinels are in the map.
+        self.assertNotIn("spinSpeed", drops)
+
+    def test_a_runaway_catalogue_is_bounded_and_says_so(self) -> None:
+        # PR #103 review (greptile P2). The cap cannot bite on a real appliance (the largest
+        # measured catalogue is 154 categories), so the flag appearing at all means the
+        # schema is malformed -- and a dropped program must never read as a program the
+        # appliance does not have.
+        cap = diagnostics._PROGRAM_MATRIX_MAX_PROGRAMS
+        categories = {
+            f"program_{index:04d}": FakeCommand({
+                "spinSpeed": FakeParam(value="800", typology="enum", values=["0", "800"]),
+            })
+            for index in range(cap + 5)
+        }
+        matrix = self._matrix(categories, active="program_0000")
+
+        self.assertEqual(cap, len(matrix["per_program"]))
+        self.assertTrue(matrix["per_program_truncated"])
+        # The raw count is untouched, so the withholding is measurable.
+        self.assertEqual(cap + 5, matrix["categories_total"])
+        # Deterministic: the retained programs are the first in sorted order.
+        self.assertEqual("program_0000", min(matrix["per_program"]))
+
+    def test_a_catalogue_within_the_cap_carries_no_truncation_flag(self) -> None:
+        self.assertNotIn("per_program_truncated", self._matrix(self._catalogue()))
+
+    def test_a_pinned_value_is_length_bounded(self) -> None:
+        # The one cloud-controlled string the section prints.
+        cap = diagnostics._PROGRAM_MATRIX_VALUE_MAX_CHARS
+        categories = {
+            "cotton": FakeCommand({
+                "programFamily": FakeParam(
+                    value="x" * (cap * 3), typology="fixed", values=["x" * (cap * 3)]
+                ),
+            }),
+        }
+        matrix = self._matrix(categories)
+        self.assertEqual(cap, len(matrix["per_program"]["cotton"]["fixed"]["programFamily"]))
+
+    def test_a_mac_straddling_the_cap_is_masked_before_it_is_cut(self) -> None:
+        # PR #104 review (coderabbitai). `_redact` walks the finished block and the only
+        # value-shaped mask, `_MAC_RE`, matches a MAC only with all six octet groups
+        # present. Slicing to the cap FIRST hands it a fragment that no longer matches, and
+        # the remains travel to a public issue in cleartext. Measured on this very value:
+        # cut-first ends "...3c:71:bf:", mask-first ends "...***".
+        # Mutation-proof: `str(declared)[:cap]` leaves the octets in the output.
+        cap = diagnostics._PROGRAM_MATRIX_VALUE_MAX_CHARS
+        straddling = "x" * (cap - 9) + "3c:71:bf:b8:11:22"
+        categories = {
+            "cotton": FakeCommand({
+                "programFamily": FakeParam(value=straddling, typology="fixed",
+                                           values=[straddling], schema=straddling),
+            }),
+        }
+        emitted = self._matrix(categories)["per_program"]["cotton"]["fixed"]["programFamily"]
+        self.assertNotIn("3c:71:bf", emitted)
+        self.assertTrue(emitted.endswith("***"), emitted)
+        self.assertLessEqual(len(emitted), cap)
+
+    def test_an_unimportable_program_options_costs_the_section_not_the_dump(self) -> None:
+        # Same contract `RegistryDegradationTest` pins for the seven platform modules: a
+        # module that will not import costs its own tables and never the walk. Mutation-
+        # proof: without the guard the `from .program_options import ...` raises straight
+        # out of the appliance block.
+        appliance = FakeAppliance(
+            commands={"startProgram": self._StartProgram(self._catalogue(), "cotton")}
+        )
+        with _BrokenModules("program_options"):
+            self.assertEqual({}, diagnostics._program_option_matrix(appliance))
+        # And it comes back once the module does.
+        self.assertIn("per_program", diagnostics._program_option_matrix(appliance))
+
+    def test_absent_for_an_appliance_without_startprogram(self) -> None:
+        appliance = FakeAppliance(commands={"settings": FakeCommand({})})
+        self.assertEqual({}, diagnostics._program_option_matrix(appliance))
+
+    def test_the_section_is_omitted_from_a_block_that_has_no_programs(self) -> None:
+        # Regression guard on the wiring: every fixture in this module is category-less, so
+        # the key must not appear at all rather than as an empty object.
+        _, blocks = _entry_diag()
+        for block in blocks.values():
+            self.assertNotIn("program_options", block)
+
+    def test_the_section_reaches_the_appliance_block(self) -> None:
+        coord = _build_coordinator()
+        coord.data[WD_ID]["appliance"] = FakeAppliance(
+            commands={"startProgram": self._StartProgram(self._catalogue(), "cotton")}
+        )
+        hass = FakeHass(coord)
+        result = _run(diagnostics.async_get_config_entry_diagnostics(hass, FakeEntry()))
+        block = {b["type"]: b for b in result["appliances"]}["WD"]
+        self.assertEqual(
+            ["prewash", "spinSpeed", "temp"], block["program_options"]["union_params"]
+        )
+        self.assertEqual(
+            {
+                "settable": {"spinSpeed": "400"},
+                "fixed": {"temp": "30"},
+                "absent": ["prewash"],
+            },
+            block["program_options"]["per_program"]["delicate"],
+        )
+
+
+# ---------------------------------------------------------------------------
+# The option vocabulary (issue #106): `appliance_options`, `opt_compatibility`
+# and the join between them, `option_slots`.
+# ---------------------------------------------------------------------------
+
+# The one real compatibility matrix anyone has captured, read from where the repository
+# already keeps it rather than copied into a fixture. It is a cloud response nobody can
+# regenerate -- one dishwasher, one user, one day -- and it is stored beside a README
+# explaining the trap it contains. A second copy under tests/fixtures/ would be a second
+# thing to keep true, and the day the two drifted this guard would still pass while
+# testing a value the cloud never sent. It is deliberately NOT skipped when missing: the
+# whole point of the class below is to notice when something has happened to that file.
+_ISSUE106_DUMPS = REPO_ROOT / "diagnostics" / "issue106-dumps"
+_DW_MODEL_ATTRS = _ISSUE106_DUMPS / "bbosson-XS6B0S3FSB-2026-09-21-model_attributes.json"
+_DW_DECODED = _ISSUE106_DUMPS / "bbosson-XS6B0S3FSB-2026-09-21-optCompatibility-decoded.json"
+
+
+def _real_opt_compat_b64() -> str:
+    """The `optCompatibility` value exactly as the cloud sent it."""
+    return json.loads(_DW_MODEL_ATTRS.read_text(encoding="utf-8"))["optCompatibility"]
+
+
+def _b64(payload: str) -> str:
+    return base64.b64encode(payload.encode("utf-8")).decode("ascii")
+
+
+def _decoded_matrix(text):
+    """The matrix a reader gets out of `text`, or None when they get nothing.
+
+    Both failure shapes collapse to one answer on purpose: which of them a truncation
+    produces is an accident of arithmetic (a cut at a length divisible by four decodes
+    cleanly to half a document and dies in `json.loads`, a cut anywhere else dies in
+    `b64decode`), and the guard below cares only that the reader ends up with nothing.
+    """
+    if not isinstance(text, str):
+        return None
+    try:
+        return json.loads(base64.b64decode(text, validate=True).decode("utf-8"))
+    except (binascii.Error, UnicodeDecodeError, ValueError):
+        return None
+
+
+class OptionAppliance:
+    """An appliance exposing exactly the surfaces asked for, and no others.
+
+    `_UNSET` leaves the attribute OFF the object rather than setting it to None: the
+    sections under test distinguish "this engine has no such property" from "it has one
+    and the answer is empty", and a double that always carried both could not exercise
+    the first.
+    """
+
+    def __init__(self, options=_UNSET, additional_data=_UNSET, model_attributes=_UNSET):
+        self.commands = {}
+        if options is not _UNSET:
+            self.options = options
+        if additional_data is not _UNSET:
+            self.additional_data = additional_data
+        if model_attributes is not _UNSET:
+            self.model_attributes = model_attributes
+
+
+def _option_block(appliance=None, attributes=None, app_type="TD"):
+    return diagnostics._appliance_block(
+        "id1",
+        {
+            "appliance": OptionAppliance(options={}, additional_data={})
+            if appliance is None
+            else appliance,
+            "type": app_type,
+            "attributes": {} if attributes is None else attributes,
+            "statistics": {},
+        },
+    )
+
+
+class ApplianceOptionsTest(unittest.TestCase):
+    """`appliance_options`: the slot -> option-name map, from every source that sees it.
+
+    The cloud names a programme option twice -- a long name in the command schema and a
+    legacy `opt1..opt11` slot on the wire -- and the map between them is per-APPLIANCE
+    data that exists nowhere in the app binary. We send it back on every command and,
+    before this section, printed it nowhere, so issue #106 could not be diagnosed from a
+    dump at all.
+    """
+
+    # The two real shapes this section has to tell apart, taken verbatim from the two
+    # captures in this repository rather than invented: a dryer that DOES use legacy
+    # slots (note the trailing space in `"opt1 "` -- that is what the cloud sends), and a
+    # washer that maps every option name onto itself and so uses no slots at all.
+    TD_SLOTS = {
+        "opt1 ": "anticrease",
+        "opt2": "dryingManager",
+        "opt3": "bestIroning",
+        "opt4": "hybrid",
+        "opt5": "photoPlasmaStatus",
+    }
+    WM_IDENTITY = {
+        "nightWashStatus": "nightWashStatus",
+        "haier_SoakPrewashSelection": "haier_SoakPrewashSelection",
+    }
+
+    @staticmethod
+    def _history(options):
+        """The command echo, in the shape the live captures carry it."""
+        return {
+            "commandHistory": {
+                "command": {"commandName": "startProgram", "applianceOptions": options}
+            }
+        }
+
+    def _options(self, appliance=None, attributes=None):
+        return diagnostics._appliance_options(
+            OptionAppliance(options={}, additional_data={})
+            if appliance is None
+            else appliance,
+            {} if attributes is None else attributes,
+        )
+
+    def test_the_slot_map_is_printed_exactly_as_the_cloud_sent_it(self):
+        # The whole contract in one assertion: no strip, no sort, no normalisation.
+        # `"opt1 "` really arrives with a trailing space, and a section that tidied it
+        # away would send a maintainer hunting a slot that does not exist under the name
+        # the cloud actually accepts.
+        block = self._options(
+            OptionAppliance(options=dict(self.TD_SLOTS), additional_data={})
+        )
+        self.assertEqual("aliases", block["read"]["state"])
+        self.assertEqual(self.TD_SLOTS, block["read"]["rows"])
+        self.assertEqual(list(self.TD_SLOTS), list(block["read"]["rows"]))
+
+    def test_the_trailing_space_survives_redaction_and_serialisation(self):
+        # Verbatim only counts if it is still verbatim in the FILE. `_redact` rebuilds
+        # every mapping key by key and Home Assistant serialises the result, so the
+        # guarantee is asserted after both rather than on the helper's return value.
+        block = _option_block(
+            OptionAppliance(options=dict(self.TD_SLOTS), additional_data={})
+        )
+        rows = json.loads(json.dumps(block))["appliance_options"]["read"]["rows"]
+        self.assertIn("opt1 ", rows)
+        self.assertEqual("anticrease", rows["opt1 "])
+
+    def test_an_identity_map_is_neither_absent_nor_empty(self):
+        # The real washer maps every option name onto itself. That is a POSITIVE finding
+        # -- this model uses no legacy slots -- and the three states must stay
+        # distinguishable, because a reader who cannot tell them apart concludes the
+        # appliance has no options at all.
+        identity = self._options(
+            OptionAppliance(options=dict(self.WM_IDENTITY), additional_data={})
+        )
+        self.assertEqual("identity", identity["read"]["state"])
+        self.assertEqual(self.WM_IDENTITY, identity["read"]["rows"])
+        self.assertEqual("empty", self._options()["read"]["state"])
+        self.assertEqual({}, self._options()["read"]["rows"])
+        self.assertEqual("absent", self._options(OptionAppliance())["read"]["state"])
+
+    def test_the_section_is_emitted_even_when_every_source_is_mute(self):
+        # "The cloud told us nothing about options here" is an answer issue #106 needs as
+        # often as a populated map is. A section that vanished when empty would leave a
+        # reader unable to tell a silent cloud from a dump taken before it existed.
+        block = _option_block(app_type="AC")["appliance_options"]
+        self.assertEqual("empty", block["read"]["state"])
+        self.assertEqual("absent", block["last_command"]["state"])
+        self.assertEqual("absent", block["catalog_sibling"]["state"])
+
+    def test_the_section_sits_between_the_model_and_the_shadow(self):
+        # The pinned order is load bearing: every option NAME printed further down is
+        # only interpretable through this map, so it has to arrive before them and beside
+        # the other model-level catalogue data. It may not move ABOVE `model_attributes`
+        # either, which `FreshnessPlacementTest` pins from the other side.
+        keys = list(_option_block(app_type="AC"))
+        self.assertLess(keys.index("model_attributes"), keys.index("appliance_options"))
+        self.assertLess(keys.index("appliance_options"), keys.index("attributes"))
+        self.assertLess(keys.index("appliance_options"), keys.index("commands"))
+
+    def test_the_name_does_not_collide_with_the_entry_options(self):
+        # `entry.options` is the config-entry toggles and has nothing to do with this.
+        # The two live in different namespaces and the names must stay different too, or
+        # every grep and every jq filter over an issue attachment becomes ambiguous.
+        dump, blocks = _entry_diag()
+        self.assertIn("options", dump["entry"])
+        self.assertNotIn("options", blocks["AC"])
+
+    def test_the_command_echo_is_read_and_compared_with_our_own(self):
+        # The echo is the only source that can be INDEPENDENT of our catalogue read, and
+        # a disagreement is the finding: a stale catalogue, or a cache serving a map the
+        # cloud has since changed.
+        stale = self._options(
+            OptionAppliance(options={"opt1 ": "anticrease"}, additional_data={}),
+            self._history(dict(self.TD_SLOTS)),
+        )
+        self.assertEqual("aliases", stale["last_command"]["state"])
+        self.assertEqual(self.TD_SLOTS, stale["last_command"]["rows"])
+        self.assertEqual("differs", stale["read_vs_last_command"])
+        agreeing = self._options(
+            OptionAppliance(options=dict(self.TD_SLOTS), additional_data={}),
+            self._history(dict(self.TD_SLOTS)),
+        )
+        self.assertEqual("match", agreeing["read_vs_last_command"])
+
+    def test_two_silent_sources_are_unknown_and_never_agreement(self):
+        # Two empty maps must not be reported as agreeing: "nothing to compare" is its
+        # own answer, and rendering it as `match` would manufacture a corroboration out
+        # of two silences on exactly the appliances where the map is the missing datum.
+        self.assertEqual("unknown", self._options()["read_vs_last_command"])
+
+    def test_a_mangled_first_level_sibling_survives_as_a_residue(self):
+        # The loader flattens a first-level `options` to its last leaf, which
+        # `CatalogOptionsSiblingTest` in tests/test_command_catalog_hydration.py pins
+        # against the real loader. The residue is the only surviving evidence that the
+        # sibling the official app reads existed at all.
+        block = self._options(
+            OptionAppliance(
+                options=dict(self.TD_SLOTS),
+                additional_data={"options": "photoPlasmaStatus"},
+            )
+        )
+        self.assertEqual("mangled", block["catalog_sibling"]["state"])
+        self.assertEqual("photoPlasmaStatus", block["catalog_sibling"]["residue"])
+
+    def test_an_absent_sibling_is_told_apart_from_an_absent_surface(self):
+        # Measured: an EMPTY first-level sibling leaves no key in `additional_data` at
+        # all, exactly like a payload that never carried one, so `absent` owns that
+        # ambiguity. What it must not do is conflate it with an appliance object that has
+        # no `additional_data` surface -- a statement about THIS integration rather than
+        # about the cloud, and so a token of its own.
+        self.assertEqual("absent", self._options()["catalog_sibling"]["state"])
+        self.assertEqual(
+            "unavailable",
+            self._options(OptionAppliance(options={}))["catalog_sibling"]["state"],
+        )
+
+    def test_a_sibling_kept_as_a_mapping_is_printed_like_any_other_map(self):
+        # Unreachable through today's loader and deliberately supported: the day
+        # `options` is lifted out of the candidate the way `applianceModel` already is,
+        # this row starts printing the real map with no change here.
+        block = self._options(
+            OptionAppliance(options={}, additional_data={"options": dict(self.TD_SLOTS)})
+        )
+        self.assertEqual("mapping", block["catalog_sibling"]["state"])
+        self.assertEqual(self.TD_SLOTS, block["catalog_sibling"]["rows"])
+
+    def test_a_raising_surface_costs_its_own_row_and_not_the_dump(self):
+        # `options` and `additional_data` are properties on cloud-filled objects, and
+        # `_appliance_block` is called with no try/except around it from either entry
+        # point. The dumps that matter most are taken while something is already broken.
+        class Hostile:
+            commands = {}
+
+            @property
+            def options(self):
+                raise RuntimeError("boom")
+
+            @property
+            def additional_data(self):
+                raise RuntimeError("boom")
+
+        block = self._options(Hostile(), ExplodingMapping({"machMode": "1"}))
+        self.assertEqual("unreadable", block["read"]["state"])
+        self.assertEqual("unreadable", block["catalog_sibling"]["state"])
+        self.assertEqual("unreadable", block["last_command"]["state"])
+
+    def test_a_surface_that_is_present_but_hostile_is_unreadable_too(self):
+        # Distinct from the test above, and the difference is where the failure sits.
+        # There the SURFACE raised, so nothing about the cloud could be read at all; here
+        # `additional_data` is a perfectly ordinary mapping whose `.get` is the thing that
+        # breaks -- the shape `_last_fetch` and `_freshness` already guard against on
+        # cloud-filled envelopes. Both answer `unreadable` rather than `absent`, because
+        # `absent` is a claim about what the vendor sent and this row cannot make it.
+        block = self._options(
+            OptionAppliance(options={}, additional_data=ExplodingMapping())
+        )
+        self.assertEqual("unreadable", block["catalog_sibling"]["state"])
+        self.assertEqual("empty", block["read"]["state"])
+
+    def test_a_non_mapping_surface_is_unreadable_not_absent(self):
+        # Two different findings. `absent` is the ordinary answer on every type with no
+        # programme options; `unreadable` says the surface is there and holds something
+        # it should not, which is the only one of the two a maintainer should act on.
+        block = self._options(OptionAppliance(options=["opt1"], additional_data={}))
+        self.assertEqual("unreadable", block["read"]["state"])
+        self.assertEqual({}, block["read"]["rows"])
+
+    def test_malformed_rows_are_printed_counted_and_never_read_as_identity(self):
+        # A slot the cloud declared with a null name is itself the finding, so the row is
+        # printed. It must not be able to make the verdict `identity`: a row that does not
+        # carry its own name is a row that still has to be translated.
+        block = self._options(
+            OptionAppliance(
+                options={"opt1 ": None, 5: "x", "opt3": "hygiene"}, additional_data={}
+            )
+        )
+        self.assertEqual({"opt1 ": None, "5": "x", "opt3": "hygiene"}, block["read"]["rows"])
+        self.assertEqual(2, block["read"]["malformed_rows"])
+        self.assertEqual("aliases", block["read"]["state"])
+
+    def test_the_verdict_is_taken_before_redaction_masks_a_row(self):
+        # `_redact` masks on KEY name, so an option whose long name collides with an
+        # identity key prints as `***`. A reader deciding identity-versus-aliases by
+        # diffing the printed rows would read that masked row as an alias; the token is
+        # computed on the raw pairs and cannot be fooled that way.
+        block = _option_block(
+            OptionAppliance(options={"code": "code", "opt2": "opt2"}, additional_data={}),
+            app_type="DW",
+        )["appliance_options"]
+        self.assertEqual("identity", block["read"]["state"])
+        self.assertEqual("***", block["read"]["rows"]["code"])
+
+    def test_every_way_a_row_can_go_missing_is_counted(self):
+        # One number for three causes, because a reader needs one fact out of all of them:
+        # the map above has fewer rows than the cloud sent. A missing row HERE reads as an
+        # option the appliance does not have.
+        cap = diagnostics._OPTION_MAP_MAX_ROWS
+        wide = self._options(
+            OptionAppliance(
+                options={f"opt{i}": f"n{i}" for i in range(cap + 16)}, additional_data={}
+            )
+        )["read"]
+        self.assertEqual(cap, len(wide["rows"]))
+        self.assertEqual(16, wide["rows_dropped"])
+
+        # Two long keys bounding to the same text: nothing raises, one row simply
+        # overwrites the other.
+        prefix = "x" * (diagnostics._OPTION_TEXT_MAX_CHARS + 1)
+        collided = self._options(
+            OptionAppliance(options={prefix + "a": "v", prefix + "b": "v"}, additional_data={})
+        )["read"]
+        self.assertEqual(1, len(collided["rows"]))
+        self.assertEqual(1, collided["rows_dropped"])
+
+        # A key that is not a bounded scalar at all is dropped rather than stringified:
+        # rendering a cloud container under a key of our choosing is what `_bounded_text`
+        # exists to refuse.
+        container = self._options(
+            OptionAppliance(options={("t", "u"): "v", "ok": "ok"}, additional_data={})
+        )["read"]
+        self.assertEqual({"ok": "ok"}, container["rows"])
+        self.assertEqual(1, container["rows_dropped"])
+
+    def test_a_mac_shaped_value_is_masked_before_it_is_cut(self):
+        # `_bounded_text`, never a bare slice: mask first, then cut. Both halves of this
+        # mapping come from the cloud, so both are bounded -- the long name is a key on an
+        # identity model and a value on a slotted one.
+        block = self._options(
+            OptionAppliance(options={"opt1": "AA:BB:CC:DD:EE:FF"}, additional_data={})
+        )
+        self.assertNotIn("AA:BB", json.dumps(block))
+
+
+class OptCompatibilityMatrixTest(unittest.TestCase):
+    """The decoded matrix, against the one real dishwasher capture (issue #106).
+
+    Every number here was measured off diagnostics/issue106-dumps/ rather than chosen:
+    1180 base64 characters, 885 decoded bytes, twelve programme groups, seven option
+    names, and the two duplicated keys the cloud wrote and every JSON parser eats.
+    """
+
+    def setUp(self):
+        self.section = diagnostics._opt_compatibility(
+            {"optCompatibility": _real_opt_compat_b64()}
+        )
+
+    def test_it_decodes_and_reports_both_sizes(self):
+        self.assertNotIn("error", self.section)
+        self.assertEqual(1180, self.section["source_chars"])
+        self.assertEqual(885, self.section["decoded_bytes"])
+
+    def test_the_functional_id_wrapper_is_unwrapped_and_named(self):
+        # The app does the same unwrap (@decomp.txt:1761741), and a reader comparing this
+        # section against it has to know which branch was taken.
+        self.assertEqual("functionalId", self.section["keyed_by"])
+        self.assertNotIn("functionalId", self.section["programs"])
+        self.assertEqual(12, len(self.section["programs"]))
+        self.assertIn("9|12", self.section["programs"])
+        self.assertIn("6|18|7|8|15|16", self.section["programs"])
+
+    def test_the_vocabulary_is_six_slots_and_one_real_name(self):
+        # The reason `option_slots` cannot assume `optN`: this matrix mixes legacy slot
+        # spellings with a full parameter name, and `tabStatus` is in the command schema
+        # under exactly that name.
+        self.assertEqual(
+            ["opt2", "opt3", "opt4", "opt5", "opt7", "opt8", "tabStatus"],
+            self.section["vocabulary"],
+        )
+
+    def test_the_duplicates_the_app_silently_loses_are_reported(self):
+        # The finding of the whole section. `"9|12"` declares opt5 twice and opt8 three
+        # times; `JSON.parse` keeps the last of each, so the app itself acts on a matrix
+        # missing three constraints.
+        reported = {
+            (tuple(row["path"]), row["key"]): row["count"]
+            for row in self.section["duplicate_keys"]
+        }
+        self.assertEqual(
+            {
+                (("functionalId", "9|12"), "opt5"): 2,
+                (("functionalId", "9|12"), "opt8"): 3,
+            },
+            reported,
+        )
+
+    def test_every_losing_subtree_is_quoted_verbatim(self):
+        # Counts alone would say three constraints were lost and not WHICH three. These
+        # are the bytes the cloud wrote and the app never sees.
+        rows = {row["key"]: row for row in self.section["duplicate_keys"]}
+        self.assertEqual(
+            [{"tabStatus": {"opt8": "0"}, "opt8": {"tabStatus": "0"}}],
+            rows["opt5"]["dropped"],
+        )
+        self.assertEqual([{"opt5": "0"}, {"opt4": "0"}], rows["opt8"]["dropped"])
+
+    def test_programs_is_the_collapsed_view_and_kept_agrees_with_it(self):
+        # `programs` is what the appliance behaves according to, so it must be the LAST
+        # occurrence -- and `kept` must be that same object, or the two halves of the
+        # section would be describing different matrices.
+        group = self.section["programs"]["9|12"]
+        self.assertEqual({"opt8": "0"}, group["opt5"])
+        for row in self.section["duplicate_keys"]:
+            self.assertEqual(group[row["key"]], row["kept"], row["key"])
+
+    def test_the_whole_section_is_json_serialisable(self):
+        # `_JsonPairs` is a tuple subclass and must never survive the collapse: one
+        # leaking into the block is a TypeError in HA's encoder, i.e. no dump at all.
+        json.dumps(self.section)
+
+    def test_the_path_is_a_list_of_segments_and_never_a_joined_string(self):
+        # The first-level keys are pipe-separated programme-id lists and the cloud may
+        # put any character in them, including whichever separator a joined path would
+        # have chosen.
+        for row in self.section["duplicate_keys"]:
+            self.assertIsInstance(row["path"], list)
+            self.assertIn("|", row["path"][1])
+
+
+class OptCompatibilityDegradationTest(unittest.TestCase):
+    """Every way the value can be wrong, and the promise that it costs only itself."""
+
+    @staticmethod
+    def _section(value):
+        return diagnostics._opt_compatibility({"optCompatibility": value})
+
+    def test_an_absent_attribute_keeps_the_section_out_of_the_dump(self):
+        self.assertEqual({}, diagnostics._opt_compatibility({}))
+        self.assertEqual({}, diagnostics._opt_compatibility({"optCompatibility": None}))
+
+    def test_a_non_mapping_surface_is_ignored(self):
+        self.assertEqual({}, diagnostics._opt_compatibility("not a mapping"))
+        self.assertEqual({}, diagnostics._opt_compatibility(None))
+
+    def test_a_non_string_is_reported_as_a_shape_not_as_an_encoding(self):
+        # Coercing with str() would report `invalid_base64` and blame the encoding for a
+        # value that was never encoded.
+        self.assertEqual("not_text", self._section({"a": 1})["error"])
+        self.assertEqual("not_text", self._section(17)["error"])
+
+    def test_an_empty_or_blank_value_says_so(self):
+        self.assertEqual("empty", self._section("")["error"])
+        self.assertEqual("empty", self._section("   \n ")["error"])
+
+    def test_surrounding_whitespace_does_not_cost_the_matrix(self):
+        # The cloud ships padded strings elsewhere -- `"opt1 "` with the trailing space --
+        # so refusing over a stray newline would be refusing over the vendor's own habit.
+        section = self._section(" " + _real_opt_compat_b64() + "\n")
+        self.assertEqual(885, section["decoded_bytes"])
+        self.assertEqual("functionalId", section["keyed_by"])
+
+    def test_an_oversized_value_is_refused_and_measured_never_truncated(self):
+        section = self._section("A" * (diagnostics._OPT_COMPAT_MAX_SOURCE_CHARS + 1))
+        self.assertEqual("too_large", section["error"])
+        self.assertEqual(
+            diagnostics._OPT_COMPAT_MAX_SOURCE_CHARS + 1, section["source_chars"]
+        )
+        # A refusal, not a cut: half a base64 blob is not half a matrix.
+        self.assertNotIn("programs", section)
+
+    def test_the_real_value_is_nowhere_near_the_cap(self):
+        # A cap that could bite the only appliance anyone has dumped is not a runaway
+        # guard, it is a filter.
+        self.assertLess(
+            len(_real_opt_compat_b64()) * 10, diagnostics._OPT_COMPAT_MAX_SOURCE_CHARS
+        )
+
+    def test_a_masked_value_is_refused_rather_than_half_decoded(self):
+        # The A4 mechanism, exercised directly. With b64decode's DEFAULT validate=False
+        # this input returns 450 bytes and raises nothing, so a `_bounded_text` applied
+        # upstream would produce a matrix that parses and lies.
+        masked = _real_opt_compat_b64()[:600] + diagnostics._REDACTED
+        self.assertEqual(450, len(base64.b64decode(masked)))  # the trap, measured
+        with self.assertRaises((binascii.Error, ValueError)):
+            base64.b64decode(masked, validate=True)
+        self.assertEqual("invalid_base64", self._section(masked)["error"])
+
+    def test_a_cut_off_a_four_character_boundary_is_caught_by_the_padding(self):
+        self.assertEqual("invalid_base64", self._section(_real_opt_compat_b64()[:-41])["error"])
+        self.assertEqual("invalid_base64", self._section(_real_opt_compat_b64()[:-43])["error"])
+
+    def test_a_cut_on_a_four_character_boundary_is_caught_only_by_the_json(self):
+        # Valid base64, 855 real bytes, and still not a matrix. This is why the decode
+        # guard and the parse guard are two guards and not one.
+        cut = _real_opt_compat_b64()[:-40]
+        self.assertEqual(855, len(base64.b64decode(cut, validate=True)))
+        section = self._section(cut)
+        self.assertEqual("invalid_json", section["error"])
+        self.assertEqual(855, section["decoded_bytes"])
+
+    def test_non_utf8_bytes_are_reported_as_such(self):
+        section = self._section(base64.b64encode(b"\xff\xfe\x00").decode("ascii"))
+        self.assertEqual("invalid_utf8", section["error"])
+        self.assertEqual(3, section["decoded_bytes"])
+
+    def test_valid_json_that_is_not_an_object_is_reported_as_such(self):
+        self.assertEqual("not_an_object", self._section(_b64("[1,2]"))["error"])
+        self.assertEqual("not_an_object", self._section(_b64('"nope"'))["error"])
+
+    def test_a_deeply_nested_document_costs_the_section_and_not_the_dump(self):
+        # `json.loads` raises RecursionError -- a RuntimeError, which `except ValueError`
+        # does NOT catch -- and this payload is well under the cap. Without the broad arm
+        # one absurd catalogue row costs the reporter the whole file.
+        deep = _b64(('{"a":' * 1200) + "1" + ("}" * 1200))
+        self.assertLess(len(deep), diagnostics._OPT_COMPAT_MAX_SOURCE_CHARS)
+        section = self._section(deep)
+        self.assertEqual("unreadable", section["error"])
+        self.assertEqual(len(deep), section["source_chars"])
+
+    def test_a_matrix_with_no_functional_id_wrapper_uses_the_root(self):
+        section = self._section(_b64('{"9|12":{"opt1":"0"}}'))
+        self.assertIsNone(section["keyed_by"])
+        self.assertEqual({"9|12": {"opt1": "0"}}, section["programs"])
+        self.assertEqual(["opt1"], section["vocabulary"])
+
+    def test_an_empty_functional_id_object_is_still_unwrapped(self):
+        # In JavaScript `{}` is truthy, so the app unwraps it; testing truthiness here
+        # instead of `isinstance(..., Mapping)` would make this section disagree with the
+        # app on a malformed catalogue.
+        section = self._section(_b64('{"functionalId":{}}'))
+        self.assertEqual("functionalId", section["keyed_by"])
+        self.assertEqual({}, section["programs"])
+        self.assertEqual([], section["vocabulary"])
+
+    def test_a_falsy_non_object_functional_id_falls_through_to_the_root(self):
+        section = self._section(_b64('{"functionalId":null,"9":{"opt1":"0"}}'))
+        self.assertIsNone(section["keyed_by"])
+        self.assertIn("9", section["programs"])
+
+    def test_no_duplicates_means_no_key(self):
+        self.assertNotIn("duplicate_keys", self._section(_b64('{"9":{"opt1":"0"}}')))
+
+    def test_a_duplicate_nested_inside_a_losing_occurrence_is_told_apart(self):
+        # Without the occurrence index in the child path these two records would be filed
+        # under an identical path and a reader could not say which subtree each belonged
+        # to -- in the section whose only job is separating what survived from what did not.
+        section = self._section(_b64('{"9":{"o":{"x":"0","x":"1"},"o":{"y":"0","y":"1"}}}'))
+        paths = {(tuple(row["path"]), row["key"]) for row in section["duplicate_keys"]}
+        self.assertIn((("9",), "o"), paths)
+        self.assertIn((("9", "o[0]"), "x"), paths)
+        self.assertIn((("9", "o[1]"), "y"), paths)
+
+
+class OptCompatibilityVocabularyTest(unittest.TestCase):
+    """The seam `option_slots` reuses, tested as the seam it is."""
+
+    def test_it_collects_option_names_at_every_depth_and_no_group_keys(self):
+        programs = {
+            "6|18": {"opt5": "0", "opt4": "0"},
+            "9|12": {"opt8": {"tabStatus": {"opt5": "0"}}},
+        }
+        self.assertEqual(
+            ["opt4", "opt5", "opt8", "tabStatus"],
+            diagnostics._opt_compatibility_vocabulary(programs),
+        )
+
+    def test_it_never_returns_a_programme_group_key(self):
+        self.assertEqual(
+            ["opt1"], diagnostics._opt_compatibility_vocabulary({"6|18|7": {"opt1": "0"}})
+        )
+
+    def test_it_survives_anything_that_is_not_a_mapping(self):
+        self.assertEqual([], diagnostics._opt_compatibility_vocabulary(None))
+        self.assertEqual([], diagnostics._opt_compatibility_vocabulary([1, 2]))
+        self.assertEqual([], diagnostics._opt_compatibility_vocabulary({"9": "0"}))
+
+
+class OptCompatibilityPlacementTest(unittest.TestCase):
+    """Where the section sits and when it appears, which is most of what it buys."""
+
+    @staticmethod
+    def _block(model_attributes):
+        return _option_block(
+            OptionAppliance(
+                options={}, additional_data={}, model_attributes=model_attributes
+            ),
+            app_type="DW",
+        )
+
+    def test_it_sits_directly_under_the_base64_it_decodes(self):
+        # Adjacency is the ergonomics: a reader who has just scrolled past 1180 opaque
+        # characters should find out what they say within the next two keys.
+        keys = list(self._block({"optCompatibility": _real_opt_compat_b64()}))
+        self.assertLess(keys.index("model_attributes"), keys.index("opt_compatibility"))
+        self.assertLess(keys.index("opt_compatibility"), keys.index("attributes"))
+
+    def test_a_model_with_no_matrix_gets_no_section(self):
+        # Which is every appliance anyone has dumped except the dishwasher. An empty
+        # shape would be something a reader tries to interpret.
+        self.assertNotIn("opt_compatibility", self._block({"zones": "fridge"}))
+        self.assertNotIn("opt_compatibility", self._block({}))
+
+    def test_a_refused_matrix_still_produces_a_block(self):
+        # The promise: the section degrades to itself and never to the dump.
+        block = self._block({"optCompatibility": "!!!not base64!!!", "zones": "a"})
+        self.assertEqual("invalid_base64", block["opt_compatibility"]["error"])
+        self.assertEqual("a", block["model_attributes"]["zones"])
+        self.assertIn("coverage", block)
+
+
+class OptCompatibilityVerbatimTest(unittest.TestCase):
+    """A4: `model_attributes` must not start bounding the value this section decodes.
+
+    `_bounded_text` is this module's standard treatment for an unconstrained cloud
+    string, and pointing it at `model_attributes` -- the one section with no cap at all
+    -- would be an entirely reasonable-looking patch. It would also be SILENT:
+    `b64decode`'s default `validate=False` discards the `***` and returns shorter,
+    plausible bytes, so the dump would carry a matrix that parses, reads correctly, and
+    forbids combinations the model never forbade.
+
+    These tests pass on arrival, which is the point. They do not forbid bounding the map
+    -- they fail the day it is bounded without exempting the envelopes, which is the
+    distinction `_model_attributes`' docstring asks a reviewer to keep.
+    """
+
+    def test_the_cloud_bytes_reach_the_section_through_the_whole_block(self):
+        raw = _real_opt_compat_b64()
+        block = _option_block(
+            OptionAppliance(
+                options={}, additional_data={}, model_attributes={"optCompatibility": raw}
+            ),
+            app_type="DW",
+        )
+        # The printed value, byte for byte. Nothing between `applianceModel.attributes`
+        # and the dump may shorten, mask or normalise it.
+        self.assertEqual(raw, block["model_attributes"]["optCompatibility"])
+        section = block["opt_compatibility"]
+        self.assertNotIn("error", section)
+        self.assertEqual(885, section["decoded_bytes"])
+        self.assertEqual(12, len(section["programs"]))
+        self.assertEqual(2, len(section["duplicate_keys"]))
+
+    def test_every_cap_this_module_declares_would_destroy_it(self):
+        # The failure this class exists to prevent, demonstrated rather than argued. Every
+        # bound in the module is tried, because the plausible mistake is not inventing a
+        # new cap but REUSING one of these on a section that also prints model attributes.
+        for cap in (
+            diagnostics._PROGRAM_MATRIX_VALUE_MAX_CHARS,
+            diagnostics._FUTURE_MAX_VALUE_CHARS,
+            diagnostics._OPTION_TEXT_MAX_CHARS,
+            diagnostics._CONN_CATEGORY_MAX_CHARS,
+        ):
+            with self.subTest(cap=cap):
+                bounded = diagnostics._bounded_text(_real_opt_compat_b64(), cap)
+                self.assertNotEqual(_real_opt_compat_b64(), bounded)
+                self.assertIsNone(_decoded_matrix(bounded))
+
+    def test_the_masks_the_dump_does_run_leave_it_alone(self):
+        # The two masks that DO run on every leaf are cleared explicitly, so a future
+        # reader does not have to re-derive why a 1180-character cloud string is safe:
+        # `_MAC_RE` needs six colon-separated octet groups and base64 has no colons, and
+        # `_redact` matches on KEY names.
+        raw = _real_opt_compat_b64()
+        self.assertEqual(raw, diagnostics._jsonable(raw))
+        self.assertEqual(
+            {"optCompatibility": raw}, diagnostics._redact({"optCompatibility": raw})
+        )
+
+    def test_the_capture_on_disk_still_decodes_to_its_companion_file(self):
+        # Guards the FIXTURE rather than the code. The decoded companion is stored raw on
+        # purpose, because re-serialising it would erase the duplicate keys that are the
+        # whole reason for keeping it; if someone tidies either file this fails before a
+        # test that depends on them goes quietly green against a value the cloud never sent.
+        decoded = base64.b64decode(_real_opt_compat_b64(), validate=True)
+        self.assertEqual(_DW_DECODED.read_bytes().strip(), decoded)
+        self.assertIn(b'"opt5":{"opt8":"0"},"opt8":{"opt5":"0"}', decoded)
+
+
+class OptionSlotsTest(unittest.TestCase):
+    """`option_slots`: which legacy slot each programme option answers to (issue #106).
+
+    A pure join over three sections the same document already prints, which is what makes
+    the only interpreting section in this dump safe to ship: every row can be rebuilt by
+    hand from `program_options`, `appliance_options` and `opt_compatibility`.
+    """
+
+    TD_ECHO = {
+        "opt1 ": "anticrease",
+        "opt2": "dryingManager",
+        "opt3": "bestIroning",
+        "opt4": "hybrid",
+        "opt5": "photoPlasmaStatus",
+    }
+
+    @staticmethod
+    def _options(read=None, last=None):
+        return {
+            "read": {"state": "ok", "rows": read or {}},
+            "last_command": {"state": "ok", "rows": last or {}},
+        }
+
+    def _slots(self, names, options=None, matrix=None):
+        return diagnostics._option_slots(
+            {"command": "startProgram", "union_params": sorted(names)},
+            options if options is not None else self._options(),
+            {"vocabulary": sorted(matrix)} if matrix is not None else {},
+        )
+
+    def test_the_clouds_own_malformed_slot_key_survives_verbatim(self):
+        # Character for character. The real dryer is addressed by `"opt1 "`, and that
+        # malformation is the most diagnostic detail in the block: it is the reason a
+        # consumer matching on `"opt1"` finds nothing.
+        block = self._slots(["anticrease", "photoPlasmaStatus"], self._options(last=self.TD_ECHO))
+        self.assertEqual(
+            {"slot": "opt1 ", "source": "options_last_command"}, block["params"]["anticrease"]
+        )
+        self.assertIn("opt1 ", json.dumps(block))
+
+    def test_a_slot_spelled_with_stray_whitespace_still_finds_its_parameter(self):
+        # The same malformation from the other side: a schema parameter honestly named
+        # `opt1` must not miss its own row because the cloud's key carries a space. The
+        # stripped spelling is used for the LOOKUP only; what is printed is the raw key.
+        block = self._slots(["opt1"], self._options(read={"opt1 ": "anticrease"}))
+        self.assertEqual(
+            {"slot": "opt1 ", "source": "options_read", "alias": "anticrease"},
+            block["params"]["opt1"],
+        )
+
+    def test_a_padded_row_cannot_steal_the_key_another_row_really_has(self):
+        # The test above and this one are the two halves of the same rule, and only the
+        # first half was ever checked. When BOTH spellings arrive, the stripped form of
+        # the padded row used to claim `opt1` before the row honestly named `opt1` could,
+        # so a schema parameter spelled `opt1` resolved to the other row's alias: a
+        # confident wrong slot in the one section whose contract is to print nothing
+        # rather than guess. Raw spellings now win outright (PR #107 review).
+        block = self._slots(
+            ["opt1"],
+            self._options(read={"opt1 ": "anticrease", "opt1": "dryingManager"}),
+        )
+        self.assertEqual(
+            {"slot": "opt1", "source": "options_read", "alias": "dryingManager"},
+            block["params"]["opt1"],
+        )
+        # The losing row is NOT reported as unresolved, and that is deliberate rather
+        # than an oversight of the fix: `unresolved_slots` asks whether a slot names
+        # something the schema lacks, and `"opt1 "` stripped is a parameter the schema
+        # has. It stays visible where the raw truth lives -- `appliance_options.read`
+        # prints every row verbatim -- so nothing the cloud sent leaves the document;
+        # the join simply has one correspondence to state and states it once.
+        self.assertNotIn("unresolved_slots", block)
+
+    def test_an_identity_mapped_appliance_reads_as_one(self):
+        # The real washer uses no slots: it maps every option name to itself. Rows whose
+        # `slot` equals their own key ARE the finding, and the redundant `alias` is
+        # suppressed so such an appliance does not print it on every row.
+        block = self._slots(
+            ["nightWashStatus", "haier_SoakPrewashSelection", "spinSpeed"],
+            self._options(last={
+                "nightWashStatus": "nightWashStatus",
+                "haier_SoakPrewashSelection": "haier_SoakPrewashSelection",
+            }),
+        )
+        self.assertEqual(
+            {"slot": "nightWashStatus", "source": "options_last_command"},
+            block["params"]["nightWashStatus"],
+        )
+        self.assertNotIn("alias", block["params"]["haier_SoakPrewashSelection"])
+        self.assertNotIn("spinSpeed", block["params"])
+
+    def test_a_slot_named_parameter_carries_the_name_it_stands_for(self):
+        # The app mixes both spellings in ONE payload (@decomp.txt:1843556), so a lookup
+        # that only asked "is this a VALUE of the map" would answer nothing for the
+        # slot-spelled half of a schema.
+        block = self._slots(["opt2"], self._options(read={"opt2": "hygiene"}))
+        self.assertEqual(
+            {"slot": "opt2", "source": "options_read", "alias": "hygiene"},
+            block["params"]["opt2"],
+        )
+
+    def test_the_read_map_is_consulted_before_the_command_echo(self):
+        # The order is a confidence ranking: `read` is the map this integration actually
+        # transmits, so a row sourced from it explains our own behaviour.
+        block = self._slots(
+            ["prewash"],
+            self._options(read={"opt3": "prewash"}, last={"opt4": "prewash"}),
+        )
+        self.assertEqual("opt3", block["params"]["prewash"]["slot"])
+        self.assertEqual("options_read", block["params"]["prewash"]["source"])
+
+    def test_slots_naming_options_the_schema_does_not_have_are_reported(self):
+        # On the only real slotted appliance this is the LARGER half: four of the five
+        # slots the dryer echoed name options its own startProgram does not declare. Drop
+        # them and the dump says "one option has a slot" while hiding that the two
+        # vocabularies barely overlap.
+        block = self._slots(["photoPlasmaStatus"], self._options(last=self.TD_ECHO))
+        self.assertEqual(
+            {
+                "opt1 ": "anticrease",
+                "opt2": "dryingManager",
+                "opt3": "bestIroning",
+                "opt4": "hybrid",
+            },
+            block["unresolved_slots"]["options_last_command"],
+        )
+        # A slot that DID find its parameter is not repeated here.
+        self.assertNotIn("opt5", block["unresolved_slots"]["options_last_command"])
+
+    def test_a_parameter_nothing_is_known_about_gets_no_row(self):
+        # 39 rows of `{"slot": null, "source": null}` around the one row that says
+        # something is what the real dryer would otherwise print.
+        block = self._slots(["spinSpeed", "temp", "prewash"], self._options(read={"opt1": "prewash"}))
+        self.assertEqual(["prewash"], sorted(block["params"]))
+
+    def test_the_denominator_is_stated_so_the_filter_cannot_mislead(self):
+        # The same contract `categories_total` holds against `per_program`: a filtered map
+        # must say what it was filtered from, or a reader concludes the appliance has one
+        # option parameter.
+        block = self._slots(["spinSpeed", "temp", "prewash"], self._options(read={"opt1": "prewash"}))
+        self.assertEqual(3, block["params_considered"])
+        self.assertEqual(1, len(block["params"]))
+
+    def test_there_is_no_static_fallback_table(self):
+        # Deleted deliberately rather than omitted. The decompiled app's tables contribute
+        # ZERO rows on both real appliances in this repository, and they contradict each
+        # other on the dishwasher issue #106 was opened about -- `hygiene` is `opt7` in
+        # two command-parameter enums and `opt2` in the dishwasher-labelled catalogue
+        # entry (@decomp.txt:978496, 1010138 against 975325). A confident wrong slot in a
+        # file attached to a public issue is believed; a null reads as "we do not know".
+        block = self._slots(["prewash", "hygiene", "anticrease", "threeInOne"])
+        self.assertEqual({}, block["params"])
+        self.assertEqual(4, block["params_considered"])
+
+    def test_in_matrix_matches_by_name_and_by_slot(self):
+        # The real matrix uses both: the captured dishwasher writes its constraints over
+        # six legacy slots and one honest parameter name.
+        vocabulary = {"opt2", "opt3", "opt4", "opt5", "opt7", "opt8", "tabStatus"}
+        block = self._slots(
+            ["hygiene", "tabStatus", "extraDry"],
+            self._options(read={"opt2": "hygiene"}),
+            vocabulary,
+        )
+        self.assertTrue(block["params"]["hygiene"]["in_matrix"])    # by slot
+        self.assertTrue(block["params"]["tabStatus"]["in_matrix"])  # by name
+        self.assertEqual(2, block["matrix_matched"])
+        # `extraDry` has no slot and no matrix mention, so it has nothing to report and
+        # gets no row -- `false` is printed only where the row exists for another reason.
+        self.assertNotIn("extraDry", block["params"])
+        self.assertFalse(
+            self._slots(
+                ["prewash"], self._options(read={"opt9": "prewash"}), {"opt2"}
+            )["params"]["prewash"]["in_matrix"]
+        )
+
+    def test_the_matrix_names_nothing_here_accounts_for_are_listed(self):
+        # "The cloud sent a compatibility matrix whose vocabulary touches nothing this
+        # appliance declares" is a real outcome, and this is where a reader sees it.
+        block = self._slots(
+            ["hygiene"], self._options(read={"opt2": "hygiene"}), {"opt2", "opt5", "opt8"}
+        )
+        self.assertEqual(1, block["matrix_matched"])
+        self.assertEqual(["opt5", "opt8"], block["matrix_only"])
+
+    def test_no_matrix_means_no_column_rather_than_a_column_of_false(self):
+        # A column of `false` on an appliance that shipped no matrix reads as "the matrix
+        # does not apply here" when the truth is "there is no matrix".
+        block = self._slots(["prewash"], self._options(read={"opt1": "prewash"}))
+        self.assertNotIn("in_matrix", block["params"]["prewash"])
+        self.assertNotIn("matrix_matched", block)
+        self.assertNotIn("matrix_only", block)
+
+    def test_two_slots_claiming_one_option_print_no_slot(self):
+        # The rows arrive in a deterministic order, so a winner would be perfectly stable
+        # -- which is exactly what makes a wrong answer survive review. Naming the
+        # conflict and printing no slot is the honest half.
+        block = self._slots(
+            ["prewash"], self._options(read={"opt1": "prewash", "opt9": "prewash"})
+        )
+        self.assertEqual({"slot": None, "source": "options_read"}, block["params"]["prewash"])
+        self.assertEqual({"options_read": {"prewash": ["opt1", "opt9"]}}, block["ambiguous_slots"])
+
+    def test_a_third_slot_joins_the_conflict_instead_of_replacing_it(self):
+        # Two rows open a conflict, and every row after them has to be APPENDED to it.
+        # An implementation that reopened the list on each collision would keep only the
+        # last pair and print a conflict narrower than the one the cloud actually sent --
+        # a reader counting the slots would then believe one of the three is unclaimed.
+        block = self._slots(
+            ["prewash"],
+            self._options(read={"opt1": "prewash", "opt5": "prewash", "opt9": "prewash"}),
+        )
+        self.assertEqual({"slot": None, "source": "options_read"}, block["params"]["prewash"])
+        self.assertEqual(
+            {"options_read": {"prewash": ["opt1", "opt5", "opt9"]}},
+            block["ambiguous_slots"],
+        )
+
+    def test_an_options_section_that_is_not_a_mapping_costs_only_its_rows(self):
+        # `appliance_options` is built a few lines earlier in the same dump, so this can
+        # only happen if that section is ever made to degrade to something else. The join
+        # still has `union_params` and must answer with the half it has rather than take
+        # the appliance block down with it.
+        block = diagnostics._option_slots(
+            {"command": "startProgram", "union_params": ["prewash"]},
+            "not a mapping",
+            {"vocabulary": ["opt1"]},
+        )
+        self.assertEqual("startProgram", block["command"])
+        self.assertEqual(1, block["params_considered"])
+        self.assertEqual({}, block["params"])
+        self.assertEqual(["opt1"], block["matrix_only"])
+        self.assertEqual(0, block["matrix_matched"])
+
+    def test_the_leftover_map_announces_a_truncation_as_a_sibling(self):
+        # A sibling and not a key inside the map, for the reason
+        # `attributes_last_update_truncated` is one: every key of that map is a
+        # cloud-CHOSEN slot, so a reserved `truncated` entry could not be told apart from
+        # a cloud that published a slot called `truncated`.
+        cap = diagnostics._OPTION_SLOT_MAX_UNRESOLVED
+        flood = {f"opt{index:03d}": f"unknown{index}" for index in range(cap + 5)}
+        block = self._slots(["prewash"], self._options(read=flood))
+        self.assertEqual(cap, len(block["unresolved_slots"]["options_read"]))
+        self.assertTrue(block["unresolved_slots_truncated"])
+        self.assertNotIn("truncated", block["unresolved_slots"]["options_read"])
+
+    def test_an_appliance_with_no_programme_options_gets_no_section(self):
+        # Which settles which TYPES carry this section without needing a type list: it
+        # appears exactly where there are programme options to reconcile.
+        self.assertEqual({}, diagnostics._option_slots({}, self._options(), {}))
+        self.assertEqual(
+            {}, diagnostics._option_slots({"union_params": []}, self._options(), {})
+        )
+        self.assertNotIn("option_slots", _option_block(app_type="AC"))
+
+    def test_it_reads_the_built_sections_and_never_the_appliance(self):
+        # The property that makes an interpreting section safe: handed the finished
+        # blocks, it cannot disagree with what the document prints, and a reader who
+        # distrusts a row can rebuild it by hand from two sections above.
+        signature = inspect.signature(diagnostics._option_slots)
+        self.assertEqual(
+            ["program_options", "appliance_options", "opt_compatibility"],
+            list(signature.parameters),
+        )
+
+    def test_the_section_sits_directly_after_program_options(self):
+        # Read apart they are two curiosities; read together they are the answer to #106.
+        category = FakeCommand({"prewash": FakeParam(value="0"), "program": FakeParam(value="p1")})
+
+        class StartProgram:
+            categories = {"p1": category}
+            parameters = category.parameters
+
+        appliance = OptionAppliance(
+            options={"opt1": "prewash"}, additional_data={}
+        )
+        appliance.commands = {"startProgram": StartProgram()}
+        block = diagnostics._appliance_block(
+            "id1",
+            {"appliance": appliance, "type": "WM", "attributes": {}, "statistics": {}},
+        )
+        keys = list(block)
+        self.assertEqual("option_slots", keys[keys.index("program_options") + 1])
+        self.assertEqual(
+            {"slot": "opt1", "source": "options_read"},
+            block["option_slots"]["params"]["prewash"],
+        )
+        json.dumps(block)
+
+
+class _LayeredAppliance:
+    """An appliance exposing the two live merge layers the way the engine does.
+
+    `attributes` is the context payload with the shadow under `parameters`; the
+    statistics and settings layers reach `_appliance_block` through the coordinator
+    entry instead, which is where `_build_appliance_entry` copies them.
+    """
+
+    def __init__(self, context=None, shadow=None):
+        self.commands = {}
+        self.attributes = dict(context or {})
+        if shadow is not None:
+            self.attributes["parameters"] = dict(shadow)
+
+
+class _RaisingAttributesAppliance:
+    commands = {}
+
+    @property
+    def attributes(self):
+        raise RuntimeError("attributes unreadable")
+
+
+def _snapshot(appliance, statistics, settings):
+    """The flat map `_get_attributes` would have built from these layers, holding the
+    SAME objects: the shadow check in `_merge_layer_keys` is by identity."""
+    merged = dict(statistics or {})
+    try:
+        raw = getattr(appliance, "attributes", None)
+    except RuntimeError:  # _RaisingAttributesAppliance
+        raw = None
+    if isinstance(raw, Mapping):
+        merged.update(raw)
+        merged.update(raw.get("parameters") or {})
+    if isinstance(settings, Mapping):
+        merged.update(settings)
+    return merged
+
+
+def _layered_block(appliance, statistics=None, settings=None, attributes=None):
+    statistics = {} if statistics is None else statistics
+    data = {
+        "appliance": appliance,
+        "type": "AC",
+        "attributes": (
+            _snapshot(appliance, statistics, settings)
+            if attributes is None
+            else attributes
+        ),
+        "statistics": statistics,
+    }
+    if settings is not None:
+        data["settings"] = settings
+    return diagnostics._appliance_block("id1", data)
+
+
+class StatisticsSectionTest(unittest.TestCase):
+    """The statistics payload and the keys the merge let one layer overwrite (#73)."""
+
+    def test_the_statistics_payload_is_emitted_verbatim(self):
+        _, blocks = _entry_diag()
+        self.assertEqual({"programsCounter": 12}, blocks["WD"]["statistics"])
+        self.assertEqual({}, blocks["AC"]["statistics"])
+
+    def test_nested_statistics_survive_as_structure(self):
+        # The real washer payload carries lists of objects (`mostUsedPrograms`,
+        # `loadingPercentage`); they must stay JSON structure, not a repr string.
+        payload = {
+            "mostUsedPrograms": [{"prCode": "124", "count": 109}],
+            "temperatureUsage": {"temp40": 10},
+        }
+        block = _layered_block(_LayeredAppliance(), statistics=payload)
+        self.assertEqual(payload, block["statistics"])
+        json.dumps(block)
+
+    def test_identity_inside_the_statistics_payload_is_redacted(self):
+        block = _layered_block(
+            _LayeredAppliance(),
+            statistics={
+                "macAddress": "AA:BB:CC:DD:EE:FF",
+                "note": "seen on AA:BB:CC:DD:EE:FF",
+            },
+        )
+        self.assertEqual("***", block["statistics"]["macAddress"])
+        self.assertNotIn("AA:BB:CC:DD:EE:FF", json.dumps(block))
+
+    def test_a_key_the_shadow_overwrote_keeps_its_statistics_value_here(self):
+        """The #73 question: the flat map shows the shadow's figure, and the one the
+        statistics endpoint sent is readable only in `statistics`."""
+        reading = FakeShadowAttribute("6396", AC_STAMP_OLD)
+        appliance = _LayeredAppliance(shadow={"totalElectricityUsed": reading})
+        block = _layered_block(
+            appliance, statistics={"totalElectricityUsed": 639.6}
+        )
+        self.assertEqual("6396", block["attributes"]["totalElectricityUsed"])
+        self.assertEqual(639.6, block["statistics"]["totalElectricityUsed"])
+        self.assertEqual(
+            {"totalElectricityUsed": ["statistics", "shadow"]},
+            block["attributes_overridden"],
+        )
+
+    def test_a_shadow_key_newer_than_the_snapshot_is_not_named_the_winner(self):
+        """The snapshot was built while only statistics carried the key, and the push
+        added it to the live shadow afterwards. The printed map still shows the
+        statistics value, so naming the shadow as the winner would contradict it."""
+        appliance = _LayeredAppliance(
+            shadow={"totalElectricityUsed": FakeShadowAttribute("6396", AC_STAMP_NEW)}
+        )
+        block = _layered_block(
+            appliance,
+            statistics={"totalElectricityUsed": 639.6},
+            attributes={"totalElectricityUsed": 639.6},
+        )
+        self.assertEqual(639.6, block["attributes"]["totalElectricityUsed"])
+        self.assertEqual({}, block["attributes_overridden"])
+
+    def test_an_equal_but_distinct_value_is_not_the_shadow_s_object(self):
+        # Equality would pass here and identity must not: a snapshot value that merely
+        # compares equal was not taken from this shadow parameter.
+        appliance = _LayeredAppliance(shadow={"k": [1]})
+        block = _layered_block(appliance, statistics={"k": [1]}, attributes={"k": [1]})
+        self.assertEqual({}, block["attributes_overridden"])
+
+    def test_no_overlap_is_an_explicit_empty_finding(self):
+        appliance = _LayeredAppliance(context={"lastConnEvent": {}}, shadow={"a": 1})
+        block = _layered_block(appliance, statistics={"b": 2}, settings={"c.d": 3})
+        self.assertEqual({}, block["attributes_overridden"])
+
+    def test_every_layer_holding_a_key_is_named_in_merge_order(self):
+        appliance = _LayeredAppliance(context={"k": 1}, shadow={"k": 2})
+        block = _layered_block(
+            appliance, statistics={"k": 0}, settings={"k": 3}
+        )
+        self.assertEqual(
+            {"k": ["statistics", "context", "shadow", "settings"]},
+            block["attributes_overridden"],
+        )
+
+    def test_the_rows_are_sorted(self):
+        appliance = _LayeredAppliance(shadow={"zeta": 1, "alpha": 2})
+        block = _layered_block(appliance, statistics={"zeta": 0, "alpha": 0})
+        self.assertEqual(["alpha", "zeta"], list(block["attributes_overridden"]))
+
+    def test_an_appliance_with_no_attributes_surface_still_compares_its_layers(self):
+        # FakeApplianceNoModel has no `attributes` at all: only the two layers the
+        # coordinator entry carries are left, and they can still collide.
+        block = _layered_block(
+            FakeApplianceNoModel(commands={}),
+            statistics={"k": 1},
+            settings={"k": 2},
+        )
+        self.assertEqual({"k": ["statistics", "settings"]}, block["attributes_overridden"])
+
+    def test_an_unreadable_attributes_surface_costs_its_layers_not_the_dump(self):
+        block = _layered_block(
+            _RaisingAttributesAppliance(), statistics={"k": 1}, settings={"k": 2}
+        )
+        self.assertEqual({"k": ["statistics", "settings"]}, block["attributes_overridden"])
+        json.dumps(block)
+
+    def test_a_non_mapping_settings_entry_is_ignored(self):
+        appliance = _LayeredAppliance(shadow={"k": 1})
+        block = _layered_block(appliance, statistics={"k": 0}, settings="junk")
+        self.assertEqual({"k": ["statistics", "shadow"]}, block["attributes_overridden"])
+
+    def test_the_two_sections_sit_between_the_instants_and_the_commands(self):
+        _, blocks = _entry_diag()
+        keys = list(blocks["AC"])
+        at = keys.index("attributes_last_update")
+        # `history_recovery` explains the active category of `commands` (issue #115).
+        self.assertEqual(
+            ["statistics", "attributes_overridden", "history_recovery", "commands"],
+            keys[at + 1:at + 5],
+        )
+
+
+class AttributeOverridesDriftGuardTest(unittest.TestCase):
+    """`_MERGE_LAYERS` is a replay of `hon_client._get_attributes`, and a replay that
+    drifts from the merge would name the wrong winner in the very dump opened to find
+    out which value won. Every combination of two or more layers is run through the
+    REAL merge, and the value it keeps must be the last layer the section names."""
+
+    def test_the_last_named_layer_is_the_value_the_real_merge_keeps(self):
+        import itertools
+
+        from custom_components.addhon.hon_client import _get_attributes
+
+        layers = diagnostics._MERGE_LAYERS
+        for size in range(2, len(layers) + 1):
+            for held in itertools.combinations(layers, size):
+                with self.subTest(held=held):
+                    statistics = {"k": "statistics"} if "statistics" in held else {}
+                    settings = {"k": "settings"} if "settings" in held else {}
+                    context = {"k": "context"} if "context" in held else {}
+                    appliance = types.SimpleNamespace(
+                        attributes={
+                            **context,
+                            "parameters": (
+                                {"k": "shadow"} if "shadow" in held else {}
+                            ),
+                        },
+                        statistics=statistics,
+                        settings=settings,
+                    )
+                    merged = _get_attributes(appliance)
+                    named = diagnostics._attribute_overrides(
+                        appliance, statistics, settings, merged
+                    )
+                    self.assertEqual(list(held), named["k"])
+                    self.assertEqual(named["k"][-1], merged["k"])
+
+
+class _PublishedState:
+    def __init__(self, state, **attributes):
+        self.state = state
+        self.attributes = attributes
+
+
+class _PublishedStates:
+    def __init__(self, states=None, raising=()):
+        self._states = dict(states or {})
+        self._raising = set(raising)
+
+    def get(self, entity_id):
+        if entity_id in self._raising:
+            raise RuntimeError("state machine hiccup")
+        return self._states.get(entity_id)
+
+
+class EntityPublishedStateTest(unittest.TestCase):
+    """`entities.states`: what each live entity publishes, beside the raw value."""
+
+    def tearDown(self) -> None:
+        _restore_registry()
+
+    def _dump(self, rows, states):
+        coord = _build_ap_coordinator()
+        hass = RegistryHass(coord, rows=rows, states=states)
+        _install_registry(hass)
+        result = _run(
+            diagnostics.async_get_config_entry_diagnostics(hass, FakeEntry())
+        )
+        return result["appliances"][0]["entities"]
+
+    def _rows(self, pairs=AP_ROWS, **kwargs):
+        return [FakeRegistryEntry(uid, eid, **kwargs) for uid, eid in pairs]
+
+    def test_a_live_entity_publishes_its_state_and_classes(self):
+        states = _PublishedStates({
+            "switch.purificatore_child_lock": _PublishedState(
+                "on", friendly_name="Purificatore Child lock"
+            ),
+            "switch.purificatore_touch_tone": _PublishedState("off"),
+            "fan.purificatore": _PublishedState("on"),
+            "select.purificatore_aroma": _PublishedState(
+                "12.5",
+                unit_of_measurement="kWh",
+                device_class="energy",
+                state_class="total_increasing",
+            ),
+        })
+        entities = self._dump(self._rows(), states)
+        self.assertEqual(
+            {
+                "state": "12.5",
+                "unit_of_measurement": "kWh",
+                "device_class": "energy",
+                "state_class": "total_increasing",
+            },
+            entities["states"]["select.aroma"],
+        )
+        self.assertEqual(
+            {
+                "state": "on",
+                "unit_of_measurement": None,
+                "device_class": None,
+                "state_class": None,
+            },
+            entities["states"]["switch.child_lock"],
+        )
+
+    def test_the_rows_are_sorted_and_keyed_like_the_rest_of_the_section(self):
+        states = _PublishedStates(
+            {eid: _PublishedState("on") for _uid, eid in AP_ROWS}
+        )
+        entities = self._dump(self._rows(), states)
+        self.assertEqual(
+            ["fan.purifier", "select.aroma", "switch.child_lock", "switch.touch_tone"],
+            list(entities["states"]),
+        )
+
+    def test_nothing_but_the_whitelisted_attributes_is_read(self):
+        """`friendly_name` is built from the nickname; no other attribute of the state
+        object may reach the dump either, whatever the platform puts there."""
+        states = _PublishedStates({
+            eid: _PublishedState(
+                "on", friendly_name="Salotto di Mario", options=["a", "b"], icon="x"
+            )
+            for _uid, eid in AP_ROWS
+        })
+        entities = self._dump(self._rows(), states)
+        for row in entities["states"].values():
+            self.assertEqual(
+                {"state", "unit_of_measurement", "device_class", "state_class"},
+                set(row),
+            )
+        self.assertNotIn("Salotto di Mario", json.dumps(entities))
+
+    def test_an_enum_class_is_unwrapped_to_its_token(self):
+        import enum
+
+        class _StateClass(enum.Enum):
+            MEASUREMENT = "measurement"
+
+        states = _PublishedStates({
+            AP_ROWS[0][1]: _PublishedState("1", state_class=_StateClass.MEASUREMENT),
+        })
+        entities = self._dump(self._rows(AP_ROWS[:1]), states)
+        self.assertEqual(
+            "measurement", entities["states"]["switch.child_lock"]["state_class"]
+        )
+
+    def test_a_mac_in_a_state_is_masked_before_the_cut(self):
+        long_state = "x" * 250 + "AA:BB:CC:DD:EE:FF"
+        states = _PublishedStates({AP_ROWS[0][1]: _PublishedState(long_state)})
+        entities = self._dump(self._rows(AP_ROWS[:1]), states)
+        state = entities["states"]["switch.child_lock"]["state"]
+        self.assertLessEqual(len(state), diagnostics._ENTITY_STATE_MAX_CHARS)
+        self.assertNotIn("AA:BB", state)
+
+    def test_disabled_and_not_created_entities_publish_nothing(self):
+        rows = self._rows(AP_ROWS[:1], disabled_by="user") + self._rows(AP_ROWS[1:])
+        states = _PublishedStates({
+            # touch_tone is registered and NOT live -> not_created, no state row.
+            AP_ROWS[2][1]: _PublishedState("on"),
+            AP_ROWS[3][1]: _PublishedState("rose"),
+        })
+        entities = self._dump(rows, states)
+        self.assertEqual(["switch.touch_tone"], entities["not_created"])
+        self.assertEqual(["fan.purifier", "select.aroma"], list(entities["states"]))
+
+    def test_a_restored_placeholder_publishes_nothing(self):
+        states = FakeStates(
+            live=[eid for _uid, eid in AP_ROWS[1:]], restored=[AP_ROWS[0][1]]
+        )
+        entities = self._dump(self._rows(), states)
+        self.assertNotIn("switch.child_lock", entities["states"])
+
+    def test_a_state_read_that_raises_costs_that_row_only(self):
+        states = _PublishedStates(
+            {eid: _PublishedState("on") for _uid, eid in AP_ROWS[1:]},
+            raising=[AP_ROWS[0][1]],
+        )
+        entities = self._dump(self._rows(), states)
+        self.assertNotIn("switch.child_lock", entities["states"])
+        self.assertIn("switch.touch_tone", entities["states"])
+
+    def test_without_a_state_machine_there_is_no_states_map(self):
+        """`registry_only` must not print an empty map that reads as 'nothing is
+        published': the dump could not look, which is a different statement."""
+        coord = _build_ap_coordinator()
+        hass = RegistryHass(coord, rows=self._rows())
+        _install_registry(hass)
+        result = _run(
+            diagnostics.async_get_config_entry_diagnostics(hass, FakeEntry())
+        )
+        entities = result["appliances"][0]["entities"]
+        self.assertEqual("registry_only", entities["status"])
+        self.assertNotIn("states", entities)
+
+    def test_an_appliance_with_no_rows_has_an_empty_states_map(self):
+        entities = self._dump([], _PublishedStates())
+        self.assertEqual({}, entities["states"])
+
+    def test_a_button_keeps_its_row_but_not_the_instant_it_was_pressed(self):
+        """A button's state is when somebody last pressed it: behaviour of the person,
+        not a reading of the appliance. The row stays so every live entity has one."""
+        rows = [FakeRegistryEntry("ap-unique_start", "button.purificatore_start")]
+        states = _PublishedStates({
+            "button.purificatore_start": _PublishedState(
+                "2026-09-24T08:15:00+00:00", device_class="restart"
+            ),
+        })
+        entities = self._dump(rows, states)
+        self.assertEqual(
+            {
+                "state": None,
+                "unit_of_measurement": None,
+                "device_class": "restart",
+                "state_class": None,
+            },
+            entities["states"]["button.start"],
+        )
+        self.assertNotIn("2026-09-24T08:15", json.dumps(entities))
+
+
+class _Category:
+    def __init__(self, parameters):
+        self.parameters = parameters
+
+
+class _CategorisedCommand:
+    """A startProgram whose categories include the user's saved favourites.
+
+    A favourite is what `command_loader._add_favourites` makes it: a catalogue category
+    filed under the name the user typed, carrying the engine's `favourite` marker.
+    """
+
+    def __init__(self, active, programs, favourites):
+        self.parameters = {
+            "program": FakeParam(value=active, typology="enum", values=list(programs)),
+        }
+        self.categories = {
+            name: _Category(
+                {"favourite": FakeParam(value="1")} if name in favourites else {}
+            )
+            for name in programs
+        }
+
+
+def _favourite_block(attributes=None, entities=None, favourites=("Capi nuovi",)):
+    command = _CategorisedCommand(
+        "Capi nuovi", ("Capi nuovi", "Zeta mia", "hqd_cottons"), favourites
+    )
+    appliance = FakeAppliance(commands={"startProgram": command})
+    return diagnostics._appliance_block(
+        "id1",
+        {
+            "appliance": appliance,
+            "type": "WM",
+            "attributes": {} if attributes is None else attributes,
+            "statistics": {},
+        },
+        entities,
+    )
+
+
+class FavouriteNameMaskingTest(unittest.TestCase):
+    """A favourite is filed under free text the user typed: it must not leave in a dump."""
+
+    def test_every_road_into_the_block_is_masked(self):
+        block = _favourite_block(
+            attributes={
+                "programName": "Capi nuovi",
+                "startProgram.program": "Capi nuovi",
+            },
+            entities={
+                "status": "ok",
+                "by_domain": {"select": ["program"]},
+                "states": {
+                    "select.program": {
+                        "state": "Capi nuovi",
+                        "unit_of_measurement": None,
+                        "device_class": None,
+                        "state_class": None,
+                    }
+                },
+            },
+        )
+        program = block["commands"]["startProgram"]["program"]
+        self.assertEqual("<favourite 1>", program["value"])
+        self.assertIn("<favourite 1>", program["enum"])
+        self.assertEqual("<favourite 1>", block["attributes"]["programName"])
+        self.assertEqual("<favourite 1>", block["attributes"]["startProgram.program"])
+        self.assertEqual(
+            "<favourite 1>", block["entities"]["states"]["select.program"]["state"]
+        )
+        self.assertNotIn("Capi nuovi", json.dumps(block))
+
+    def test_the_tokens_are_numbered_in_name_order_and_catalogue_names_stay(self):
+        block = _favourite_block(favourites=("Zeta mia", "Capi nuovi"))
+        self.assertEqual(
+            ["<favourite 1>", "<favourite 2>", "hqd_cottons"],
+            block["commands"]["startProgram"]["program"]["enum"],
+        )
+
+    def test_only_whole_strings_are_masked(self):
+        block = _favourite_block(attributes={"note": "Capi nuovi extra"})
+        self.assertEqual("Capi nuovi extra", block["attributes"]["note"])
+
+    def test_a_key_equal_to_a_favourite_name_is_masked_too(self):
+        block = _favourite_block(attributes={"Capi nuovi": 1})
+        self.assertEqual(1, block["attributes"]["<favourite 1>"])
+        self.assertNotIn("Capi nuovi", block["attributes"])
+
+    def test_a_blank_favourite_name_is_not_a_token(self):
+        # Mapping "" would replace every empty string in the dump.
+        placeholders = diagnostics._favourite_placeholders(
+            FakeAppliance(commands={
+                "startProgram": _CategorisedCommand("", ("", " ", "x"), ("", " "))
+            })
+        )
+        self.assertEqual({}, placeholders)
+
+    def test_an_appliance_without_favourites_is_left_as_it_was(self):
+        block = _favourite_block(attributes={"programName": "hqd_cottons"}, favourites=())
+        self.assertEqual("Capi nuovi", block["commands"]["startProgram"]["program"]["value"])
+
+    def test_an_unreadable_favourite_lookup_costs_the_mask_not_the_dump(self):
+        original = diagnostics.favourite_names
+
+        def _raise(_appliance):
+            raise RuntimeError("categories unreadable")
+
+        diagnostics.favourite_names = _raise
+        try:
+            block = _favourite_block()
+        finally:
+            diagnostics.favourite_names = original
+        json.dumps(block)
+        self.assertIn("commands", block)
+
+    def _state_block(self, state):
+        return _favourite_block(entities={
+            "status": "ok",
+            "by_domain": {"select": ["program"]},
+            "states": {
+                "select.program": {
+                    "state": state,
+                    "unit_of_measurement": None,
+                    "device_class": None,
+                    "state_class": None,
+                }
+            },
+        })
+
+    def test_the_select_s_disambiguated_label_of_a_favourite_is_masked(self):
+        """A favourite named like a catalogue program's translated label collides with
+        it, and the select suffixes the favourite with its code -- its name again."""
+        from custom_components.addhon.select import disambiguate_labels
+
+        collided = disambiguate_labels(
+            {"Capi nuovi": "Capi nuovi", "hqd_new": "Capi nuovi"}
+        )["Capi nuovi"]
+        block = self._state_block(collided)
+        self.assertEqual(
+            "<favourite 1> (<favourite 1>)",
+            block["entities"]["states"]["select.program"]["state"],
+        )
+        self.assertNotIn("Capi nuovi", json.dumps(block))
+
+    def test_the_catalogue_side_of_the_collision_is_left_alone(self):
+        # Its label is catalogue text and its code a schema slug: nothing the user typed.
+        block = self._state_block("Capi nuovi (hqd_new)")
+        self.assertEqual(
+            "Capi nuovi (hqd_new)",
+            block["entities"]["states"]["select.program"]["state"],
+        )
+
+    def test_a_favourite_s_own_name_wins_over_another_s_collided_label(self):
+        # `A (A)` is both the second favourite's name and the label the select would
+        # publish for `A` on a collision; the plain name is the exact identity.
+        placeholders = diagnostics._favourite_placeholders(
+            FakeAppliance(commands={
+                "startProgram": _CategorisedCommand(
+                    "A", ("A", "A (A)", "x"), ("A", "A (A)")
+                )
+            })
+        )
+        self.assertEqual("<favourite 1>", placeholders["A"])
+        self.assertEqual("<favourite 2>", placeholders["A (A)"])
+        self.assertEqual(
+            "<favourite 2> (<favourite 2>)", placeholders["A (A) (A (A))"]
+        )
+
+    def test_without_the_select_module_the_plain_names_are_still_masked(self):
+        import custom_components.addhon.select as select_mod
+
+        original = select_mod.disambiguate_labels
+
+        def _raise(_base):
+            raise RuntimeError("select unavailable")
+
+        select_mod.disambiguate_labels = _raise
+        try:
+            placeholders = diagnostics._favourite_placeholders(
+                FakeAppliance(commands={
+                    "startProgram": _CategorisedCommand(
+                        "x", ("Capi nuovi", "x"), ("Capi nuovi",)
+                    )
+                })
+            )
+        finally:
+            select_mod.disambiguate_labels = original
+        self.assertEqual({"Capi nuovi": "<favourite 1>"}, placeholders)
+
+    def test_the_marker_decides_not_the_shape_of_the_name(self):
+        # A favourite named like a schema slug is still a favourite, and a catalogue
+        # program with a human-looking name is not.
+        block = _favourite_block(favourites=("hqd_cottons",))
+        enum = block["commands"]["startProgram"]["program"]["enum"]
+        self.assertEqual(["Capi nuovi", "Zeta mia", "<favourite 1>"], enum)
+
+
+class HistoryRecoverySectionTest(unittest.TestCase):
+    """`history_recovery`: how the catalog load chose the category it restored.
+
+    Issue #115: `commands.startProgram` showed the vac programme active with ECO's
+    machMode, and the dump could not say whether the history or the schema put it there.
+    """
+
+    def test_printed_just_before_the_commands(self):
+        appliance = OptionAppliance(options={}, additional_data={})
+        appliance.history_recovery = {"startProgram": "machMode", "settings": "default"}
+        block = _option_block(appliance)
+        keys = list(block)
+        self.assertEqual("commands", keys[keys.index("history_recovery") + 1])
+        self.assertEqual(
+            {"startProgram": "machMode", "settings": "default"}, block["history_recovery"]
+        )
+        json.dumps(block)
+
+    def test_an_engine_without_it_prints_null(self):
+        # None, not {}: {} means a load that recovered nothing.
+        class Raising(OptionAppliance):
+            @property
+            def history_recovery(self):
+                raise RuntimeError("boom")
+
+        for appliance in (OptionAppliance(options={}, additional_data={}),
+                          Raising(options={}, additional_data={})):
+            with self.subTest(appliance=type(appliance).__name__):
+                self.assertIsNone(_option_block(appliance)["history_recovery"])
+        empty = OptionAppliance(options={}, additional_data={})
+        empty.history_recovery = {}
+        self.assertEqual({}, _option_block(empty)["history_recovery"])
+
+
+def _history_entry(timestamp=None, accepted=None, name="startProgram", **parameters):
+    """One `/history` row in the shape the cloud sends (tests/fixtures/ref_10136)."""
+    command = {"commandName": name, "parameters": dict(parameters)}
+    if timestamp is not None:
+        command["timestamp"] = timestamp
+    entry = {"command": command}
+    if accepted is not None:
+        entry["timestampAccepted"] = accepted
+    return entry
+
+
+def _history_appliance(history):
+    appliance = OptionAppliance(options={}, additional_data={})
+    appliance.command_history = history
+    return appliance
+
+
+class CommandHistorySectionTest(unittest.TestCase):
+    """`command_history`: the `/history` list the engine already downloads, printed.
+
+    Issue #112: the official app's `startProgram` payload was the evidence wanted, and
+    the only place a dump showed it -- `attributes.commandHistory` -- was reset to null
+    by the cloud between the reporter's two dumps.
+    """
+
+    def _section(self, appliance):
+        return _option_block(appliance)["command_history"]
+
+    def test_the_same_keys_in_every_state(self):
+        class Raising(OptionAppliance):
+            @property
+            def command_history(self):
+                raise RuntimeError("boom")
+
+        sections = {
+            "unavailable": self._section(OptionAppliance(options={}, additional_data={})),
+            "unreadable": self._section(Raising(options={}, additional_data={})),
+            "empty": self._section(_history_appliance([])),
+            "ok": self._section(_history_appliance([_history_entry()])),
+        }
+        for state, section in sections.items():
+            with self.subTest(state=state):
+                self.assertEqual(state, section["state"])
+                self.assertEqual({"state", "total", "shown", "entries"}, set(section))
+        self.assertEqual(
+            "unreadable", self._section(_history_appliance("not a list"))["state"]
+        )
+
+    def test_newest_first_whatever_order_the_cloud_sends(self):
+        history = [
+            _history_entry(timestamp="2026-09-01T10:00:00.0Z", temp="20"),
+            _history_entry(temp="undated-1"),
+            _history_entry(accepted="2026-09-28T10:30:55.7Z", temp="accepted-only"),
+            _history_entry(timestamp="2026-09-30T16:49:38.123Z", temp="newest"),
+            _history_entry(temp="undated-2"),
+        ]
+        entries = self._section(_history_appliance(history))["entries"]
+        self.assertEqual(
+            ["newest", "accepted-only", "20", "undated-1", "undated-2"],
+            [entry["command"]["parameters"]["temp"] for entry in entries],
+        )
+
+    def test_equal_instants_keep_the_order_received(self):
+        same = "2026-09-30T16:49:38Z"
+        history = [
+            _history_entry(timestamp=same, temp="first"),
+            _history_entry(timestamp=same, temp="second"),
+        ]
+        entries = self._section(_history_appliance(history))["entries"]
+        self.assertEqual(
+            ["first", "second"],
+            [entry["command"]["parameters"]["temp"] for entry in entries],
+        )
+
+    def test_at_most_ten_are_shown_and_the_total_says_how_many_came(self):
+        history = [
+            _history_entry(timestamp=f"2026-09-{day:02d}T10:00:00Z", day=str(day))
+            for day in range(1, 13)
+        ]
+        section = self._section(_history_appliance(history))
+        self.assertEqual(12, section["total"])
+        self.assertEqual(10, section["shown"])
+        self.assertEqual(
+            [str(day) for day in range(12, 2, -1)],
+            [entry["command"]["parameters"]["day"] for entry in section["entries"]],
+        )
+
+    def test_every_command_name_is_kept(self):
+        history = [
+            _history_entry(timestamp="2026-09-02T10:00:00Z", name="settings"),
+            _history_entry(timestamp="2026-09-01T10:00:00Z"),
+        ]
+        entries = self._section(_history_appliance(history))["entries"]
+        self.assertEqual(
+            ["settings", "startProgram"],
+            [entry["command"]["commandName"] for entry in entries],
+        )
+
+    def test_a_non_mapping_entry_is_skipped_but_counted(self):
+        section = self._section(_history_appliance(["junk", _history_entry()]))
+        self.assertEqual(2, section["total"])
+        self.assertEqual(1, section["shown"])
+
+    def test_entries_are_whole_but_identity_is_masked(self):
+        mac = "AA:BB:CC:DD:EE:FF"
+        entry = {
+            "PK": f"user#eu-west-1:identity#mac#{mac}",
+            "SK": "command#startProgram#2026-09-28T10:30:53.344Z",
+            "SK_Secondary": "startProgram#2026-09-28T10:30:53.344Z",
+            "command": {
+                "macAddress": mac,
+                "commandName": "startProgram",
+                "transactionId": f"{mac}_2026-09-28T10:30:53.344Z",
+                "device": {"mobileId": "phone-install-id", "appVersion": "2.29.8"},
+                "attributes": {"channel": "mobileApp"},
+                "parameters": {"permanentPressStatus": "1"},
+                "ancillaryParameters": {"delayStatus": "0"},
+                "timestamp": "2026-09-28T10:30:53.344Z",
+            },
+            "timestampExecuted": "2026-09-28T10:30:55.7Z",
+        }
+        printed = json.loads(
+            json.dumps(self._section(_history_appliance([entry]))["entries"][0])
+        )
+        for key in ("PK", "SK", "SK_Secondary"):
+            self.assertEqual("***", printed[key], key)
+        command = printed["command"]
+        for key in ("macAddress", "transactionId"):
+            self.assertEqual("***", command[key], key)
+        self.assertEqual("***", command["device"]["mobileId"])
+        self.assertNotIn(mac, json.dumps(printed))
+        # Positive control: the payload the section exists for arrives intact.
+        self.assertEqual({"permanentPressStatus": "1"}, command["parameters"])
+        self.assertEqual({"delayStatus": "0"}, command["ancillaryParameters"])
+        self.assertEqual("2.29.8", command["device"]["appVersion"])
+        self.assertEqual("mobileApp", command["attributes"]["channel"])
+        self.assertEqual("2026-09-28T10:30:55.7Z", printed["timestampExecuted"])
+
+    def test_the_section_sits_directly_above_attributes(self):
+        keys = list(_option_block(_history_appliance([_history_entry()])))
+        self.assertEqual(keys.index("command_history") + 1, keys.index("attributes"))
+        self.assertLess(keys.index("appliance_options"), keys.index("command_history"))
+
+
+def _slot(accepted=None, executed=None, name="startProgram", **extra):
+    """`attributes.commandHistory` in the shape the shadow carries it."""
+    slot = {"command": {"commandName": name, "timestamp": "2026-01-24T09:33:16.957Z"}}
+    if accepted is not None:
+        slot["timestampAccepted"] = accepted
+    if executed is not None:
+        slot["timestampExecuted"] = executed
+    slot.update(extra)
+    return {"commandHistory": slot}
+
+
+class LastCommandDeliveryTest(unittest.TestCase):
+    """`last_command_delivery`: did the last command the cloud accepted reach the device.
+
+    Measured on a live AC (apk2/analysis/issue115-hw/decisioni/9-prova-ac-mik.md):
+    `timestampExecuted` equal to `timestampAccepted` for the 4 commands that never
+    reached the device, 0.7-1.2 s later for the ones that did.
+    """
+
+    def _section(self, attributes):
+        return _option_block(attributes=attributes)["last_command_delivery"]
+
+    def test_a_command_that_reached_the_device(self):
+        # The #115 slot: the temperature change of 2026-09-29 11:13.
+        section = self._section(
+            _slot("2026-09-29T11:13:11.8Z", "2026-09-29T11:13:12.5Z")
+        )
+        self.assertEqual("delivered", section["verdict"])
+        self.assertEqual(0.7, section["gap_s"])
+        self.assertEqual("2026-09-29T11:13:11.800000+00:00", section["accepted"])
+        self.assertEqual("2026-09-29T11:13:12.500000+00:00", section["executed"])
+
+    def test_identical_instants_mean_it_never_reached_the_device(self):
+        # Probe A on the AC: a sparse setParameters, accepted and "executed" at once.
+        section = self._section(
+            _slot("2026-10-01T09:57:24.4Z", "2026-10-01T09:57:24.4Z")
+        )
+        self.assertEqual("not_delivered", section["verdict"])
+        self.assertEqual(0.0, section["gap_s"])
+
+    def test_instants_at_the_epoch_are_placeholders_not_a_verdict(self):
+        # An anonymised capture (tests/fixtures/ref_10136) sets every instant to the
+        # epoch: two equal placeholders are not a command that never arrived.
+        for executed in ("1970-01-01T00:00:00Z", "2026-10-01T10:00:00.0Z"):
+            with self.subTest(executed=executed):
+                section = self._section(_slot("1970-01-01T00:00:00Z", executed))
+                self.assertEqual("unknown", section["verdict"])
+
+    def test_the_window_of_a_delivered_command(self):
+        accepted = "2026-10-01T10:00:00.0Z"
+        cases = {
+            "2026-10-01T10:00:00.1Z": "unknown",  # probe C restore: 0.1 s, unexplained
+            "2026-10-01T10:00:00.4Z": "unknown",
+            "2026-10-01T10:00:00.5Z": "delivered",
+            "2026-10-01T10:00:02.6Z": "delivered",  # the hood of issue #83
+            "2026-10-01T10:00:10.0Z": "delivered",
+            "2026-10-01T10:00:10.1Z": "unknown",
+            "2026-10-01T10:01:00.0Z": "unknown",
+        }
+        for executed, verdict in cases.items():
+            with self.subTest(executed=executed):
+                self.assertEqual(
+                    verdict, self._section(_slot(accepted, executed))["verdict"]
+                )
+
+    def test_executed_before_accepted_is_two_commands_not_a_verdict(self):
+        # bbosson, issue #106 beta2: a later command moved only `timestampAccepted`.
+        section = self._section(
+            _slot("2026-09-23T09:08:48.9Z", "2026-09-23T07:22:00.0Z")
+        )
+        self.assertEqual("unknown", section["verdict"])
+        self.assertEqual(-6408.9, section["gap_s"])
+
+    def test_the_same_keys_in_every_state(self):
+        class Raising(dict):
+            def get(self, *args, **kwargs):
+                raise RuntimeError("boom")
+
+        sections = {
+            "no slot": diagnostics._last_command_delivery({}),
+            "null slot": diagnostics._last_command_delivery({"commandHistory": None}),
+            "not a mapping": diagnostics._last_command_delivery({"commandHistory": "x"}),
+            "no instants": diagnostics._last_command_delivery(_slot()),
+            "executed only": diagnostics._last_command_delivery(
+                _slot(executed="2026-09-28T10:30:55.7Z")
+            ),
+            "junk instants": diagnostics._last_command_delivery(_slot("junk", True)),
+            "raising attributes": diagnostics._last_command_delivery(Raising()),
+            "raising slot": diagnostics._last_command_delivery(
+                {"commandHistory": Raising(timestampAccepted="x")}
+            ),
+            "not a mapping at all": diagnostics._last_command_delivery(None),
+            "ok": diagnostics._last_command_delivery(
+                _slot("2026-09-29T11:13:11.8Z", "2026-09-29T11:13:12.5Z")
+            ),
+        }
+        keys = {"accepted", "executed", "gap_s", "verdict", "caveat"}
+        for state, section in sections.items():
+            with self.subTest(state=state):
+                self.assertEqual(keys, set(section))
+                json.dumps(section)
+                if state != "ok":
+                    self.assertEqual("unknown", section["verdict"])
+                    self.assertIsNone(section["gap_s"])
+        self.assertEqual(
+            "2026-09-28T10:30:55.700000+00:00", sections["executed only"]["executed"]
+        )
+        self.assertIsNone(sections["executed only"]["accepted"])
+
+    def test_the_caveat_says_the_body_may_be_an_older_command(self):
+        caveat = self._section(_slot())["caveat"]
+        for word in ("commandHistory", "startProgram", "stopProgram", "setParameters"):
+            self.assertIn(word, caveat)
+
+    def test_the_section_sits_directly_above_command_history(self):
+        keys = list(_option_block(attributes=_slot()))
+        self.assertEqual(
+            keys.index("last_command_delivery") + 1, keys.index("command_history")
+        )
+
+    def test_the_whole_dump_carries_it_and_still_no_identity(self):
+        _, blocks = _entry_diag()
+        section = blocks["AC"]["last_command_delivery"]
+        # The fixture's slot has a body and no instants.
+        self.assertEqual("unknown", section["verdict"])
+        self.assertNotIn("AA:BB:CC:DD:EE:FF", json.dumps(blocks["AC"]))
+        # Every appliance gets one, slot or not.
+        self.assertIn("last_command_delivery", blocks["WD"])
+
+    def test_the_instants_survive_redaction_and_serialisation(self):
+        block = _option_block(
+            attributes=_slot("2026-09-29T11:13:11.8Z", "2026-09-29T11:13:12.5Z")
+        )
+        section = json.loads(json.dumps(block))["last_command_delivery"]
+        self.assertEqual("2026-09-29T11:13:11.800000+00:00", section["accepted"])
+        self.assertEqual("2026-09-29T11:13:12.500000+00:00", section["executed"])
 
 
 if __name__ == "__main__":

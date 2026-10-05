@@ -45,8 +45,23 @@ APPLIANCE_WH  = "WH"      # Water heater
 APPLIANCE_HW  = "HW"      # Heat pump water heater
 APPLIANCE_RVC = "RVC"     # Robot vacuum cleaner
 
-# Groups all washing machine/tumble dryer/washer-dryer appliances
-APPLIANCE_WASH_GROUP = (APPLIANCE_WM, APPLIANCE_TD, APPLIANCE_WD)
+# The types whose `startProgram` carries a CATALOGUE of programmes: a program select,
+# explicit Start/Stop buttons, a delayed start and the programme-option controls all hang
+# off this one tuple.
+#
+# It used to be APPLIANCE_WASH_GROUP and hold the laundry family only, and that name was
+# the reason the dishwasher got nothing (issue #106): the gate asked "is this a washer"
+# when the question every consumer really means is "does this appliance declare a
+# programme catalogue". A dishwasher answers yes -- the XS 6B0S3FSB of #106 carries 45
+# startProgram categories, the same shape the washer does -- and the capability checks
+# downstream (`"startProgram" in commands`, the settable-option gate) were already written
+# against the command schema, never against the type. The family check simply ran first.
+#
+# Membership stays a TYPE list rather than becoming a pure capability probe on purpose: a
+# fridge and a cooker hood also declare `startProgram`, and theirs are preset buttons and
+# a sparse on/off command respectively, each with a control model of its own (ref_programs,
+# hood.py). A type joins here only once its catalogue has been read on a real appliance.
+APPLIANCE_PROGRAM_GROUP = (APPLIANCE_WM, APPLIANCE_TD, APPLIANCE_WD, APPLIANCE_DW)
 
 # Names of the parameters that, in hOn commands, carry the program code/name.
 # Shared between the select (options source + choice) and the "Start program"
@@ -101,6 +116,12 @@ DRY_LEVEL_LABELS_TD = {
 TEMP_LEVEL_LABELS = {"1": "minimum", "2": "low", "3": "medium", "4": "high"}
 DIRTY_LEVEL_LABELS = {"1": "little", "2": "normal", "3": "very"}
 STEAM_LEVEL_LABELS = {"0": "no_steam", "1": "cotton", "2": "delicate", "3": "synthetic"}
+# Dishwasher basket selector (issue #106). All four names are the app's own:
+# `getDiverterLevelLabel` (decomp.txt:5037045) maps "0" to `OTHER_OPTIONS.OFF` and
+# 1/2/6 to `...DIVERTER_UPPER` / `_LOWER` / `_BOTH`. "0" is the default of every
+# programme on the XS 6B0S3FSB and the usual shadow value, so it stays a choice: without
+# it the select read `unknown` whenever no basket was picked (beta2 report).
+DIVERTER_LEVEL_LABELS = {"0": "off", "1": "upper", "2": "lower", "6": "both"}
 # Unselectable dryLevel sentinels (hasDryLevelValue returns false for ''/'0'/'11'):
 # dropped from the select options so they never appear as a choice.
 DRY_LEVEL_SENTINELS = ("", "0", "11")
@@ -406,6 +427,38 @@ WASHING_PHASE_MAP = {
     "16": "washing",
     "20": "rotation_start",
     "24": "refresh",
+}
+# Washers and washer-dryers on the HQD platform (#112). The app reads a table of its own
+# there, `prPhaseToWashingPhaseSuperDrum` (apk2 decomp.txt:1003829-1003905, chosen by
+# `isPlatformHqd` in `getAppliancePhaseFromParameters` @1361186): 3 is a spin, 17-18 are
+# rinses, and 19/20/26 are phases the standard table does not have. "phase_skip" in both
+# tables is the app's SKIP_PHASE, shown as the previous number's phase (sensor.wash_phase).
+WASHING_PHASE_MAP_HQD = {
+    "0": "ready",
+    "1": "washing",
+    "2": "washing",
+    "3": "spinning",
+    "4": "rinsing",
+    "5": "rinsing",
+    "6": "rinsing",
+    "7": "drying",
+    "8": "phase_skip",
+    "9": "steam",
+    "10": "ready",
+    "11": "spinning",
+    "12": "weighing",
+    "13": "weighing",
+    "14": "washing",
+    "15": "washing",
+    "16": "washing",
+    "17": "rinsing",
+    "18": "rinsing",
+    "19": "scheduled",
+    "20": "tumbling",
+    "24": "refresh",
+    "25": "washing",
+    "26": "heating",
+    "27": "washing",
 }
 TUMBLE_DRYER_PHASE_MAP = {
     "0": "ready",

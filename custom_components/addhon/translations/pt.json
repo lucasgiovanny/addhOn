@@ -210,14 +210,16 @@
         "state": {
           "ready": "Pronto",
           "washing": "A lavar",
-          "phase_skip": "Salto de fase",
           "rinsing": "A enxaguar",
           "drying": "A secar",
           "steam": "Vapor",
           "spinning": "A centrifugar",
           "weighing": "A pesar",
           "rotation_start": "Início da rotação",
-          "refresh": "Refrescar"
+          "refresh": "Refrescar",
+          "heating": "A aquecer",
+          "scheduled": "Agendado",
+          "tumbling": "A rodar o tambor"
         }
       },
       "errors": {
@@ -721,6 +723,18 @@
           "cheese": "Queijos",
           "fruit_and_veg": "Fruta e legumes"
         }
+      },
+      "heat_pump_state": {
+        "name": "Estado",
+        "state": {
+          "error": "Erro",
+          "keep_warm": "A manter quente",
+          "off": "Desligado",
+          "remote_control_off": "Controlo remoto desativado",
+          "scheduled": "Agendado",
+          "sterilizing": "A esterilizar",
+          "working": "A funcionar"
+        }
       }
     },
     "binary_sensor": {
@@ -957,6 +971,9 @@
       },
       "combi_mode_zone6": {
         "name": "Zona 6 em ponte"
+      },
+      "keep_fresh": {
+        "name": "Manter fresco"
       }
     },
     "switch": {
@@ -1079,6 +1096,36 @@
       },
       "holiday_mode": {
         "name": "Modo férias"
+      },
+      "auto_open_door": {
+        "name": "Abertura automática da porta"
+      },
+      "eco_express": {
+        "name": "Eco express"
+      },
+      "extra_dry": {
+        "name": "Secagem extra"
+      },
+      "fast_mode": {
+        "name": "Lavagem rápida"
+      },
+      "half_load": {
+        "name": "Meia carga"
+      },
+      "intensive": {
+        "name": "Intensivo plus"
+      },
+      "intensive_mode": {
+        "name": "Intensivo"
+      },
+      "night_wash": {
+        "name": "Boa noite"
+      },
+      "soak_prewash": {
+        "name": "Pré-lavagem"
+      },
+      "tabs": {
+        "name": "Pastilhas 3 em 1"
       }
     },
     "date": {
@@ -1137,6 +1184,9 @@
       },
       "delay_off_time": {
         "name": "Atraso de desligamento"
+      },
+      "main_wash_time": {
+        "name": "Intensidade da lavagem"
       }
     },
     "select": {
@@ -1269,6 +1319,18 @@
           "kw_6_8": "6,8 kW",
           "kw_7_2": "7,2 kW"
         }
+      },
+      "diverter_level": {
+        "name": "Cesto de lavagem",
+        "state": {
+          "both": "Ambos os cestos",
+          "lower": "Cesto inferior",
+          "off": "Desligado",
+          "upper": "Cesto superior"
+        }
+      },
+      "rinse_iterations": {
+        "name": "Número de enxaguamentos"
       }
     },
     "water_heater": {
@@ -1418,7 +1480,25 @@
       "message": "Período de férias inválido: o início {start} é posterior ao fim {end}."
     },
     "setpoint_owned_by_mode": {
-      "message": "{mode} está ativo e é o aparelho que escolhe esta temperatura. Desligue o modo primeiro."
+      "message": "Um modo está ativo e é o aparelho que escolhe esta temperatura. Este aparelho não permite desligar esse modo remotamente -- use o painel do aparelho."
+    },
+    "hpwh_boost_at_target": {
+      "message": "O boost não pode iniciar: a água já está à temperatura definida."
+    },
+    "hpwh_sterilization_running": {
+      "message": "Indisponível enquanto o ciclo anti-legionela está em execução."
+    },
+    "hpwh_switch_on_first": {
+      "message": "Ligue primeiro o termoacumulador."
+    },
+    "hpwh_unavailable": {
+      "message": "O termoacumulador não aceita comandos agora: verifique os erros e o controlo remoto no painel."
+    },
+    "hpwh_vacation_active": {
+      "message": "Indisponível enquanto o modo férias está ativo."
+    },
+    "setpoint_cleared_modes": {
+      "message": "O aparelho estava a escolher esta temperatura, por isso os modos ativos foram desligados. Defina a temperatura novamente."
     }
   },
   "issues": {

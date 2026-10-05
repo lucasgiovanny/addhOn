@@ -37,6 +37,10 @@ if str(REPO) not in sys.path:
 
 _WM_FIXTURE = REPO / "tests" / "fixtures" / "wm_candy_tca286" / "startprogram_params.json"
 _TD_FIXTURE = REPO / "tests" / "fixtures" / "td_haier_hd90" / "startprogram_params.json"
+_DW_FIXTURE = REPO / "tests" / "fixtures" / "dw_haier_xs6b0s3fsb" / "startprogram_params.json"
+# Issue #112: two washers of the newer schemas, from the reporters' beta7 diagnostics.
+_WM_HAIER_FIXTURE = REPO / "tests" / "fixtures" / "wm_haier_hw80_b14959tu1s" / "startprogram_params.json"
+_WM_CANDY_HQD_FIXTURE = REPO / "tests" / "fixtures" / "wm_candy_bp49sbl8fr" / "startprogram_params.json"
 
 
 def _mod(name: str) -> types.ModuleType:
@@ -153,12 +157,18 @@ _install_stubs()
 from custom_components.addhon import number, select, switch  # noqa: E402
 from custom_components.addhon.client.engine.commands import HonCommand  # noqa: E402
 from custom_components.addhon.const import (  # noqa: E402
+    APPLIANCE_DW,
+    APPLIANCE_PROGRAM_GROUP,
     APPLIANCE_TD,
     APPLIANCE_WD,
     APPLIANCE_WM,
+    DIVERTER_LEVEL_LABELS,
 )
 from custom_components.addhon.program_options import (  # noqa: E402
+    couple_half_load_to_basket,
+    is_half_load_with_diverter,
     is_settable_option,
+    option_choices,
     startprogram_option_param,
 )
 
@@ -272,6 +282,19 @@ class CatalogPinTest(unittest.TestCase):
         "tumbling": "tumblingStatus",
         "permanent_press": "permanentPressStatus",
         "anti_crease_time": "antiCreaseTime",
+        # Washers of the newer schemas (issue #112).
+        "night_wash": "nightWashStatus",
+        "silent_mode": "silentMode",
+        "soak_prewash": "haier_SoakPrewashSelection",
+        "fast_mode": "fastMode",
+        "intensive_mode": "intensiveMode",
+        # Dishwasher (issue #106). `hygiene` above now also serves DW; these six are DW-only.
+        "eco_express": "ecoExpress",
+        "half_load": "halfLoad",
+        "extra_dry": "extraDry",
+        "intensive": "intensive",
+        "auto_open_door": "openDoor",
+        "tabs": "tabStatus",
     }
     _PINNED_SELECTS = {
         # (key, param) pairs: dry_level appears twice (type-gated WM/WD vs TD).
@@ -281,8 +304,13 @@ class CatalogPinTest(unittest.TestCase):
         ("temp_level", "tempLevel"),
         ("spin_speed", "spinSpeed"),
         ("wash_temp", "temp"),
+        ("diverter_level", "diverterLevel"),  # dishwasher, issue #106
+        ("rinse_iterations", "rinseIterations"),  # washers, issue #112
     }
-    _PINNED_NUMBERS = {"delay_time": "delayTime"}
+    _PINNED_NUMBERS = {
+        "delay_time": "delayTime",
+        "main_wash_time": "mainWashTime",  # washers, issue #112
+    }
 
     def test_switch_catalog_pinned(self) -> None:
         actual = {d.key: d.param for d in switch._PROGRAM_OPTION_SWITCHES}
@@ -327,6 +355,255 @@ class CatalogPinTest(unittest.TestCase):
                     len(set(keys)),
                     f"{app_type}/{platform}: duplicate catalog key (unique_id collision)",
                 )
+
+
+class DishwasherControlsTest(unittest.TestCase):
+    """Issue #106: the XS 6B0S3FSB dishwasher gets the controls its schema declares.
+
+    Every expectation below is read off the real appliance -- the fixture is its active
+    `startProgram` category, rebuilt from the diagnostics attached to #106 -- never
+    written from the catalogue side. A test that derived its answer from the catalogue
+    would pass on any catalogue.
+    """
+
+    # What the gate must produce on that category: seven toggles, the basket selector and
+    # the delayed start. Measured on the dump, `eco` programme, functionalId 2.
+    _EXPECTED = {
+        "ecoExpress", "halfLoad", "extraDry", "hygiene", "intensive", "openDoor",
+        "tabStatus", "diverterLevel", "delayTime",
+    }
+
+    def test_the_dishwasher_is_in_the_programme_group(self) -> None:
+        # The one line issue #106 was about: the family check ran BEFORE the capability
+        # checks, and DW was not in the family, so none of them was ever reached.
+        self.assertIn(APPLIANCE_DW, APPLIANCE_PROGRAM_GROUP)
+
+    def test_the_settable_set_matches_the_real_dishwasher(self) -> None:
+        appliance, _ = _build_appliance(_DW_FIXTURE)
+        settable = {
+            param
+            for param, drop in _catalog_entries(APPLIANCE_DW)
+            if is_settable_option(startprogram_option_param(appliance, param), drop)
+        }
+        self.assertEqual(settable, self._EXPECTED)
+
+    def test_the_fixed_toggles_create_nothing(self) -> None:
+        # Fixed in 42 programmes out of 42 on that appliance. They are present in the
+        # schema -- that is checked first, so this cannot pass by the param vanishing --
+        # and the gate has to turn them down.
+        appliance, present = _build_appliance(_DW_FIXTURE)
+        for param in ("threeInOne", "autoDose", "opt10"):
+            self.assertIn(param, present, f"{param} should be in the DW fixture")
+            self.assertFalse(
+                is_settable_option(startprogram_option_param(appliance, param)),
+                f"{param} is fixed on the XS 6B0S3FSB and must create no entity",
+            )
+
+    def test_the_basket_selector_offers_off_and_the_three_baskets(self) -> None:
+        # The device declares 0/1/2/6 and every programme defaults to "0". The app names
+        # "0" OFF (`getDiverterLevelLabel` @decomp.txt:5037045), so it is a choice here
+        # too: dropping it left the select `unknown` whenever no basket was picked.
+        appliance, _ = _build_appliance(_DW_FIXTURE)
+        param = startprogram_option_param(appliance, "diverterLevel")
+        choices = option_choices(param)
+        self.assertEqual(sorted(choices), ["0", "1", "2", "6"])
+        self.assertEqual(
+            [DIVERTER_LEVEL_LABELS[c] for c in sorted(choices)],
+            ["off", "upper", "lower", "both"],
+        )
+
+    def test_hygiene_serves_the_dishwasher_without_leaving_the_washers(self) -> None:
+        # One row for both families. Adding DW must not have cost WM or WD their switch.
+        row = next(d for d in switch._PROGRAM_OPTION_SWITCHES if d.key == "hygiene")
+        for app_type in (APPLIANCE_WM, APPLIANCE_WD, APPLIANCE_DW):
+            self.assertIn(app_type, row.types)
+        self.assertNotIn(APPLIANCE_TD, row.types)
+
+    def test_no_dishwasher_row_leaks_onto_the_washers(self) -> None:
+        # The legacy slots mean different things on the two families (`opt7` is
+        # `extraRinse3` on a washer and `hygiene` here), so a DW-only row applying to a
+        # washer would be a control for a parameter that is not what its label says.
+        dw_only = {"eco_express", "half_load", "extra_dry", "intensive", "auto_open_door", "tabs"}
+        for d in switch._PROGRAM_OPTION_SWITCHES:
+            if d.key in dw_only:
+                self.assertEqual(tuple(d.types), (APPLIANCE_DW,), d.key)
+        dv = next(d for d in select._PROGRAM_OPTION_SELECTS if d.key == "diverter_level")
+        self.assertEqual(tuple(dv.types), (APPLIANCE_DW,))
+
+
+# `model_attributes.option` of the #106 dishwasher, verbatim from its beta2 dump. The
+# matrix itself is irrelevant here: the app only asks whether the key is there.
+_DW_OPTION = "openDoor|express|tabStatus|extraDry|halfLoadPro|hygiene|intensive|openDoorCommand|totalCare"
+_DW_MODEL = {"option": _DW_OPTION, "optCompatibility": "e30=", "series": "h20"}
+
+
+class DishwasherHalfLoadBasketTest(unittest.TestCase):
+    """On the #106 dishwasher the app writes `halfLoad` from the basket, never on its own.
+
+    `isHalfLoadWithDiverter` @decomp.txt:4493117 (H-type and `halfLoadPro` in the model
+    `option`) makes the half-load key open the basket drawer, and the drawer writes
+    `halfLoad = basket ? '1' : '0'` beside `diverterLevel` (@4518160-4518202).
+    """
+
+    def test_the_real_model_is_coupled(self) -> None:
+        self.assertTrue(is_half_load_with_diverter(types.SimpleNamespace(model_attributes=_DW_MODEL)))
+
+    def test_h_type_through_the_matrix_alone(self) -> None:
+        # The first branch of `isHType`: the matrix decides, whatever the option names.
+        model = {"option": "halfLoadPro|extraDry", "optCompatibility": "e30="}
+        self.assertTrue(is_half_load_with_diverter(types.SimpleNamespace(model_attributes=model)))
+
+    def test_h_type_through_the_option_names_alone(self) -> None:
+        # The second branch of `isHType`: no matrix, but all five legacy names.
+        model = {"option": _DW_OPTION}
+        self.assertTrue(is_half_load_with_diverter(types.SimpleNamespace(model_attributes=model)))
+
+    def test_no_half_load_pro_is_not_coupled(self) -> None:
+        model = dict(_DW_MODEL, option=_DW_OPTION.replace("halfLoadPro|", ""))
+        self.assertFalse(is_half_load_with_diverter(types.SimpleNamespace(model_attributes=model)))
+
+    def test_not_h_type_is_not_coupled(self) -> None:
+        model = {"option": "halfLoadPro|extraDry"}
+        self.assertFalse(is_half_load_with_diverter(types.SimpleNamespace(model_attributes=model)))
+
+    def test_no_model_attributes_is_not_coupled(self) -> None:
+        self.assertFalse(is_half_load_with_diverter(types.SimpleNamespace()))
+
+    def _params(self, basket):
+        appliance, _ = _build_appliance(_DW_FIXTURE)
+        params = appliance.commands["startProgram"].parameters
+        params["diverterLevel"].value = basket
+        return params
+
+    def test_a_basket_turns_half_load_on(self) -> None:
+        for basket in ("1", "2", "6"):
+            params = self._params(basket)
+            self.assertEqual("1", couple_half_load_to_basket(params), basket)
+            self.assertEqual("1", str(params["halfLoad"].value), basket)
+
+    def test_no_basket_turns_half_load_off(self) -> None:
+        params = self._params("0")
+        params["halfLoad"].value = "1"
+        self.assertEqual("0", couple_half_load_to_basket(params))
+        self.assertEqual("0", str(params["halfLoad"].value))
+
+    def test_a_missing_parameter_changes_nothing(self) -> None:
+        params = self._params("1")
+        del params["diverterLevel"]
+        params["halfLoad"].value = "0"
+        self.assertIsNone(couple_half_load_to_basket(params))
+        self.assertEqual("0", str(params["halfLoad"].value))
+
+
+class DishwasherSwitchBuilderTest(unittest.TestCase):
+    """What `_appliance_switches` really builds for the #106 dishwasher."""
+
+    def _built(self, model_attributes=None):
+        appliance, _ = _build_appliance(_DW_FIXTURE)
+        if model_attributes is not None:
+            appliance.model_attributes = model_attributes
+        data = {"type": APPLIANCE_DW, "appliance": appliance, "name": "Dishwasher", "attributes": {}}
+        coordinator = types.SimpleNamespace(data={"dw1": data}, hass=None)
+        return switch._appliance_switches(coordinator, "dw1", data, None)
+
+    def test_the_seven_option_switches_are_built(self) -> None:
+        keys = {e._desc.key for e in self._built() if hasattr(e, "_desc")}
+        self.assertEqual(
+            keys,
+            {"eco_express", "half_load", "extra_dry", "hygiene", "intensive", "auto_open_door", "tabs"},
+        )
+
+    def test_a_coupled_model_gets_no_half_load_switch(self) -> None:
+        # The basket select carries the half load there, as in the app: a separate
+        # switch would be overwritten by the basket at Start.
+        keys = {e._desc.key for e in self._built(_DW_MODEL) if hasattr(e, "_desc")}
+        self.assertEqual(
+            keys,
+            {"eco_express", "extra_dry", "hygiene", "intensive", "auto_open_door", "tabs"},
+        )
+
+    def test_no_pause_switch_without_pause_commands(self) -> None:
+        # Joining the programme group makes DW eligible for the pause switch; this model
+        # declares neither `pauseProgram` nor `resumeProgram`, so eligible is all it is.
+        built = self._built()
+        self.assertFalse(
+            any(type(e).__name__ == "HonWashingMachinePauseSwitch" for e in built),
+            [type(e).__name__ for e in built],
+        )
+
+
+class NewerWasherSchemaTest(unittest.TestCase):
+    """Issue #112: the options of the newer washer schemas, on two real appliances.
+
+    The expected sets are the `program_options` settable sets the reporters' own
+    diagnostics printed for the category each fixture carries, minus the parameters the
+    official app never lets the user set (`delayStatus` and `energyLabel`, which are not
+    in its option registry, and `creaseResistSoakStatus`, which it excludes by name) and
+    `programCluster`, which no catalogue row names: read off the dumps, never derived
+    from the catalogue.
+    """
+
+    _EXPECTED = {
+        # Haier HW80-B14959TU1-S, category `hqd_smart`.
+        _WM_HAIER_FIXTURE: {
+            "delayTime", "haier_SoakPrewashSelection", "mainWashTime", "nightWashStatus",
+            "permanentPressStatus", "rinseIterations", "spinSpeed", "temp",
+        },
+        # Candy BP 49SBL8-FR, category `cottons_eu`.
+        _WM_CANDY_HQD_FIXTURE: {
+            "anticrease", "delayTime", "fastMode", "intensiveMode", "nightWashStatus",
+            "permanentPressStatus", "prewash", "silentMode", "spinSpeed", "temp",
+        },
+    }
+
+    def _built(self, fixture):
+        appliance, _ = _build_appliance(fixture)
+        data = {"type": APPLIANCE_WM, "appliance": appliance, "name": "Washer", "attributes": {}}
+        coordinator = types.SimpleNamespace(data={"wm1": data}, hass=None)
+        return switch._appliance_switches(coordinator, "wm1", data, None)
+
+    def test_the_settable_sets_match_the_reporters_appliances(self) -> None:
+        for fixture, expected in self._EXPECTED.items():
+            with self.subTest(fixture=fixture.parent.name):
+                appliance, _ = _build_appliance(fixture)
+                settable = {
+                    param
+                    for param, drop in _catalog_entries(APPLIANCE_WM)
+                    if is_settable_option(startprogram_option_param(appliance, param), drop)
+                }
+                self.assertEqual(settable, expected)
+
+    def test_the_params_the_app_never_sets_create_nothing(self) -> None:
+        # Settable in the schema, yet no control: they are in no catalogue table.
+        catalogue = {param for param, _ in _catalog_entries(APPLIANCE_WM)}
+        for fixture in self._EXPECTED:
+            _, present = _build_appliance(fixture)
+            for param in ("delayStatus", "energyLabel", "creaseResistSoakStatus"):
+                if param in present:
+                    self.assertNotIn(param, catalogue, param)
+
+    def test_the_soak_pre_wash_switches_on_to_2(self) -> None:
+        # The app sends haier_SoakPrewashSelection "2" when Pre-wash is on (the command
+        # history of the Haier reporter); its schema is a range 0..2 step 2.
+        soak = next(
+            e for e in self._built(_WM_HAIER_FIXTURE)
+            if getattr(e, "_desc", None) is not None and e._desc.key == "soak_prewash"
+        )
+        self.assertEqual((soak._off, soak._on), ("0", "2"))
+
+    def test_keep_fresh_is_built_on_a_washer(self) -> None:
+        for fixture in self._EXPECTED:
+            with self.subTest(fixture=fixture.parent.name):
+                keys = {e._desc.key for e in self._built(fixture) if hasattr(e, "_desc")}
+                self.assertIn("permanent_press", keys)
+                self.assertIn("night_wash", keys)
+
+    def test_rinses_and_main_wash_time_take_the_schema_values(self) -> None:
+        appliance, _ = _build_appliance(_WM_HAIER_FIXTURE)
+        rinses = option_choices(startprogram_option_param(appliance, "rinseIterations"))
+        self.assertEqual(rinses, ["0", "1", "2", "3", "4", "5"])
+        wash_time = option_choices(startprogram_option_param(appliance, "mainWashTime"))
+        self.assertEqual(wash_time, [str(m) for m in range(5, 55, 5)])
 
 
 if __name__ == "__main__":

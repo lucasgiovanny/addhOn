@@ -15,12 +15,15 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .base_entity import HonAccountEntity, HonBaseEntity
 from .const import (
+    APPLIANCE_DW,
     APPLIANCE_FR,
     APPLIANCE_FRE,
     APPLIANCE_HW,
+    APPLIANCE_PROGRAM_GROUP,
     APPLIANCE_REF,
-    APPLIANCE_WASH_GROUP,
+    APPLIANCE_WD,
     APPLIANCE_WH,
+    APPLIANCE_WM,
     CONF_ENABLE_DEBUG,
     CONF_ENABLE_MQTT_DEBUG,
     DOMAIN,
@@ -33,7 +36,14 @@ from .debug_utils import command_names, param_snapshot, redact_id, redact_store
 from .hon_commands import async_send_command, find_settings_param, with_operation
 from .logging_utils import reset_integration_log_level, silence_mqtt_noise
 from .param_rollback import restore_params, snapshot_params
-from .program_options import apply_pending_options, async_send_program
+from .program_labels import for_coordinator
+from .program_options import (
+    apply_pending_options,
+    async_send_program,
+    couple_half_load_to_basket,
+    drop_hidden_keep_fresh,
+    is_half_load_with_diverter,
+)
 from .ref_programs import download_codes
 
 _LOGGER = logging.getLogger(__name__)
@@ -99,7 +109,7 @@ async def async_setup_entry(
                     redact_id(appliance_id),
                 )
             continue
-        if app_type not in APPLIANCE_WASH_GROUP:
+        if app_type not in APPLIANCE_PROGRAM_GROUP:
             _LOGGER.debug("Button debug: appliance id=%s ignored, type=%s", redact_id(appliance_id), app_type)
             continue
         appliance = data.get("appliance")
@@ -275,6 +285,24 @@ class HonProgramCommandButton(HonBaseEntity, ButtonEntity):
             if self._command_name == "startProgram"
             else {}
         )
+        # Issue #106: on a dishwasher where the app makes the half load a basket choice,
+        # `halfLoad` is derived from `diverterLevel` right before sending, as the app's
+        # basket drawer writes it. Decided here, on the event loop, like the buffers above.
+        couple_basket = (
+            self._command_name == "startProgram"
+            and self._appliance_data.get("type") == APPLIANCE_DW
+            and is_half_load_with_diverter(appliance)
+        )
+        # Issue #112: the app hides Keep Fresh in some washer programmes; decided here,
+        # on the event loop, like the buffers above.
+        appliance_type = self._appliance_data.get("type")
+        washer_start = (
+            self._command_name == "startProgram"
+            and appliance_type in (APPLIANCE_WM, APPLIANCE_WD)
+        )
+        # Issue #112: a washer start names its programme (`prStr`) in the user's
+        # language. The catalog is immutable, so reading it from `_inner` is safe.
+        program_labels = for_coordinator(self.coordinator) if washer_start else None
         _LOGGER.debug(
             "Button debug: press '%s' id=%s pending_program=%s options=%s store=%s commands=%s",
             self._command_name,
@@ -360,6 +388,39 @@ class HonProgramCommandButton(HonBaseEntity, ButtonEntity):
                         # Snapshot the post-swap command's params too, so options/fixed
                         # applied below are rolled back with the swap on a send failure.
                         rollback["snapshots"].append((params, snapshot_params(params)))
+                    # (a2) Rebuild the SELECTED category from its schema, which is what the
+                    # hOn app gets for free by rebuilding its parameter map on every program
+                    # opening (`openProgramEpic`, decomp.txt:3618118-3618266) and dropping it
+                    # on unmount. Our categories instead live for the whole config entry and
+                    # keep whatever an earlier Start of this same program wrote into them
+                    # (the options are applied below and `rollback.clear()` keeps them on
+                    # success), so without this a re-selected program silently repeats the
+                    # user's old choices instead of starting at what it prescribes -- issue
+                    # #98, analysis section 9.
+                    #
+                    # AFTER the snapshots above, so a refused send rolls the rebuild back
+                    # too, and BEFORE (b), so the buffered options -- the user's explicit
+                    # choice, the one thing this must never touch -- are applied on top.
+                    #
+                    # Gated on the selected code being a real CATEGORY: `HonCommand.
+                    # categories` answers `{"_": self}` for a category-less command, whose
+                    # program parameter is a plain prCode enum, and rebuilding that would
+                    # reset the very parameter carrying the choice. A favourite refuses on
+                    # its own (it IS the user's saved configuration). `getattr` because the
+                    # command doubles in the tests have no such method.
+                    if pending_program is not None and pending_program in getattr(
+                        command, "categories", {}
+                    ):
+                        rebuild = getattr(command, "rebuild_from_schema", None)
+                        if callable(rebuild):
+                            # Called on its own line and NOT inside the debug arguments:
+                            # this rebuild is what the Start transmits, not a diagnostic.
+                            rebuilt = rebuild()
+                            _LOGGER.debug(
+                                "Button debug: program '%s' rebuilt from schema: %s",
+                                pending_program,
+                                rebuilt,
+                            )
                     # (b) Apply the buffered program options to the POST-SWAP command
                     # (#35): selecting the program swaps the active startProgram command,
                     # so the options must land on the new one. apply_pending_options skips
@@ -367,8 +428,15 @@ class HonProgramCommandButton(HonBaseEntity, ButtonEntity):
                     # setter validates each value; a bad value raises BEFORE send() below,
                     # so nothing is transmitted and the option buffer is kept for retry
                     # (the in-memory param mutation is overwritten on the next refresh).
-                    if pending_options:
-                        applied = apply_pending_options(params, pending_options)
+                    # Keep Fresh where the app hides it (issue #112): the programme's own
+                    # value goes out, not the buffered choice.
+                    options = (
+                        drop_hidden_keep_fresh(appliance, command, params, pending_options)
+                        if washer_start
+                        else pending_options
+                    )
+                    if options:
+                        applied = apply_pending_options(params, options)
                         _LOGGER.debug(
                             "Button debug: applied %d/%d program options %s",
                             len(applied),
@@ -391,13 +459,27 @@ class HonProgramCommandButton(HonBaseEntity, ButtonEntity):
                                 name,
                                 self._command_name,
                             )
+                    # (b2) Last, so the basket it reads is final: the programme's default,
+                    # the buffered choice, or a pin. Covered by the rollback snapshots.
+                    if couple_basket:
+                        coupled = couple_half_load_to_basket(params)
+                        _LOGGER.debug("Button debug: halfLoad coupled to the basket -> %s", coupled)
                     if _LOGGER.isEnabledFor(logging.DEBUG):
                         _LOGGER.debug(
                             "Button debug: sending command '%s' final_params=%s",
                             self._command_name,
                             param_snapshot(params),
                         )
-                    await command.send()
+                    # (b3) The label of the programme actually sent, read off the final
+                    # command. Passed only when the catalog has one: the engine falls
+                    # back to the raw key, or to a favourite's own name, by itself.
+                    send_kwargs = {}
+                    if program_labels is not None:
+                        slug = str(getattr(command, "category", "") or "").rsplit(".", 1)[-1]
+                        label = program_labels.label(appliance_type, slug)
+                        if label:
+                            send_kwargs["program_label"] = label
+                    await command.send(**send_kwargs)
                     rollback.clear()  # sent: nothing to roll back
                     _LOGGER.debug("Button debug: command '%s' send completed", self._command_name)
 

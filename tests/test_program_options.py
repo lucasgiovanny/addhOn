@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import copy as copy_module
 import sys
 import types
 import unittest
@@ -147,6 +148,12 @@ class FakeCoordinator:
         self.refreshes = 0
         self.last_update_success = True
         self.last_exception = None
+        # `DataUpdateCoordinator.async_update_listeners`: a program change re-renders every
+        # entity of the coordinator, because the option controls read the pending program.
+        self.listener_broadcasts = 0
+
+    def async_update_listeners(self) -> None:
+        self.listener_broadcasts += 1
 
     async def async_refresh(self) -> None:
         self.refreshes += 1
@@ -405,7 +412,7 @@ class BufferWriteTest(unittest.IsolatedAsyncioTestCase):
         entity = select.HonProgramOptionSelect(coordinator, "washer-1", desc, FakeClient())
         self._attach(entity)
 
-        self.assertEqual(["0", "400", "800", "1000", "1200"], entity._attr_options)
+        self.assertEqual(["0", "400", "800", "1000", "1200"], entity.options)
         await entity.async_select_option("800")
 
         self.assertEqual({"washer-1": {"spinSpeed": "800"}}, coordinator.pending_options)
@@ -639,6 +646,480 @@ class ApplyOnStartTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({"washer-1": {"spinSpeed": "800"}}, coordinator.pending_options)
 
 
+class _WireApi:
+    """Records what actually leaves for the cloud, body by body."""
+
+    def __init__(self, fail: bool = False) -> None:
+        self.bodies: list[dict] = []
+        self.fail = fail
+
+    async def send_command(
+        self, appliance, name, params, ancillary, category, *, wire_command=None, energy_label=True
+    ) -> bool:
+        if self.fail:
+            raise RuntimeError("cloud refused")
+        self.bodies.append({"name": name, "params": dict(params), "category": category})
+        return True
+
+
+class _WireAppliance:
+    zone = 0
+    options: dict = {}
+
+    def __init__(self, api) -> None:
+        self.api = api
+        self.commands: dict = {}
+        self.info: dict = {}
+
+    def sync_command_to_params(self, name: str) -> None:
+        pass
+
+
+def _real_categories(api):
+    """A REAL engine startProgram with two program categories.
+
+    Doubles cannot answer the question this class asks -- what leaves on the wire for an
+    option the user never touched -- because the answer is produced by the engine's own
+    serialisation of its own mutated state.
+    """
+    from custom_components.addhon.client.engine.commands import HonCommand
+
+    appliance = _WireAppliance(api)
+    categories: dict = {}
+
+    def _category(name: str, spin_default: str) -> None:
+        attributes = {"parameters": {
+            "spinSpeed": {"typology": "enum", "category": "command", "mandatory": 1,
+                          "defaultValue": spin_default, "enumValues": ["0", "400", "1400"]},
+            "temp": {"typology": "enum", "category": "command", "mandatory": 1,
+                     "defaultValue": "40", "enumValues": ["20", "40", "60"]},
+        }}
+        categories[name] = HonCommand(
+            "startProgram", attributes, appliance, categories=categories,
+            category_name=f"PROGRAMS.WM.{name.upper()}",
+        )
+
+    _category("cotton", "1400")
+    _category("delicate", "400")
+    appliance.commands["startProgram"] = categories["cotton"]
+    return appliance, categories
+
+
+class RebuildAtStartTest(unittest.IsolatedAsyncioTestCase):
+    """Start rebuilds the SELECTED category from its schema before applying the buffer.
+
+    Without it a program the user has run before starts at their old choice: the Start
+    path writes the buffered options into the category's parameters and `rollback.clear()`
+    keeps them, and nothing ever puts them back. The hOn app has no such state to carry --
+    it rebuilds its parameter map on every program opening (`openProgramEpic`
+    @3618118-3618266). Analysis: apk/analysis/issue98-99-program-options-and-wd-dry.md
+    section 9.
+    """
+
+    def _button(self, appliance, api, pending_program=None, pending_options=None,
+                command_name="startProgram"):
+        from custom_components.addhon.button import HonProgramCommandButton
+
+        coordinator = FakeCoordinator(
+            {"washer-1": {"type": "WM", "name": "W", "appliance": appliance,
+                          "attributes": {}, "settings": {}}}
+        )
+        coordinator.pending_programs = (
+            {"washer-1": pending_program} if pending_program is not None else {}
+        )
+        coordinator.pending_options = (
+            {"washer-1": dict(pending_options)} if pending_options else {}
+        )
+        button = HonProgramCommandButton(
+            coordinator, "washer-1", FakeClient(),
+            command_name=command_name, unique_suffix="start_program",
+            translation_key="start_program", icon="mdi:play-circle",
+        )
+        button.hass = FakeHass()
+        return button
+
+    async def test_a_reselected_program_starts_at_what_it_prescribes(self) -> None:
+        # The section 8.5.3 repro, end to end and on the wire.
+        api = _WireApi()
+        appliance, _ = _real_categories(api)
+        await self._button(appliance, api, "delicate", {"spinSpeed": "1400"}).async_press()
+        self.assertEqual("1400", api.bodies[0]["params"]["spinSpeed"])
+        # Second cycle: the same program is picked again and nothing is touched.
+        await self._button(appliance, api, "delicate").async_press()
+        self.assertEqual("400", api.bodies[1]["params"]["spinSpeed"])
+
+    async def test_start_without_reselecting_repeats_the_last_cycle(self) -> None:
+        # No pending selection means no question about which program is meant, so the
+        # running configuration stands: this is the pre-existing behaviour and it stays.
+        api = _WireApi()
+        appliance, _ = _real_categories(api)
+        await self._button(appliance, api, "delicate", {"spinSpeed": "1400"}).async_press()
+        await self._button(appliance, api).async_press()
+        self.assertEqual("1400", api.bodies[1]["params"]["spinSpeed"])
+
+    async def test_the_buffered_options_are_applied_after_the_rebuild(self) -> None:
+        # Order is load-bearing: rebuilding AFTER the buffer would discard the user's
+        # explicit choice, which is the one thing the rebuild must never touch.
+        api = _WireApi()
+        appliance, _ = _real_categories(api)
+        await self._button(appliance, api, "delicate", {"spinSpeed": "1400"}).async_press()
+        await self._button(appliance, api, "delicate", {"temp": "60"}).async_press()
+        self.assertEqual("60", api.bodies[1]["params"]["temp"])
+        self.assertEqual("400", api.bodies[1]["params"]["spinSpeed"])
+
+    async def test_a_refused_send_leaves_the_category_as_it_was(self) -> None:
+        # The rebuild happens after the snapshot, so the rollback covers it too.
+        from homeassistant.exceptions import HomeAssistantError
+
+        ok = _WireApi()
+        appliance, categories = _real_categories(ok)
+        await self._button(appliance, ok, "delicate", {"spinSpeed": "1400"}).async_press()
+        before = dict(categories["delicate"].parameter_groups["parameters"])
+        appliance.api = _WireApi(fail=True)
+        categories["delicate"]._api = appliance.api
+        # The refusal must surface as the button's own error contract, not a bare
+        # Exception -- a `TypeError` in the setup would otherwise pass unnoticed.
+        with self.assertRaises(HomeAssistantError):
+            await self._button(appliance, appliance.api, "delicate").async_press()
+        self.assertEqual(before, categories["delicate"].parameter_groups["parameters"])
+
+    async def test_a_command_without_categories_is_not_rebuilt(self) -> None:
+        # `HonCommand.categories` answers `{"_": self}` for a category-less command, and a
+        # program code is never "_": the selected code must be reachable as a category or
+        # the rebuild would reset the very parameter carrying the user's choice.
+        from custom_components.addhon.client.engine.commands import HonCommand
+
+        api = _WireApi()
+        appliance = _WireAppliance(api)
+        command = HonCommand("startProgram", {"parameters": {
+            "prCode": {"typology": "enum", "category": "command", "mandatory": 1,
+                       "defaultValue": "1", "enumValues": ["1", "2"]},
+        }}, appliance)
+        appliance.commands["startProgram"] = command
+        await self._button(appliance, api, "2").async_press()
+        self.assertEqual("2", api.bodies[0]["params"]["prCode"])
+
+
+class _LabelApi(_WireApi):
+    """Also records the programme name a body carries (`attributes.prStr`)."""
+
+    async def send_command(
+        self, appliance, name, params, ancillary, category, *, wire_command=None,
+        energy_label=True, program_label=None,
+    ) -> bool:
+        self.bodies.append({"name": name, "category": category, "prStr": program_label})
+        return True
+
+
+class StartProgramLabelTest(unittest.IsolatedAsyncioTestCase):
+    """Issue #112: the Start button hands the catalog label down as `prStr`."""
+
+    _button = RebuildAtStartTest._button
+
+    def _washer(self, labels=None):
+        from custom_components.addhon.program_labels import COORDINATOR_ATTR, ProgramLabels
+
+        api = _LabelApi()
+        appliance, categories = _real_categories(api)
+        appliance.appliance_type = "WM"
+        button = self._button(appliance, api, "cotton")
+        if labels is not None:
+            setattr(button.coordinator, COORDINATOR_ATTR, ProgramLabels(labels))
+        return api, appliance, categories, button
+
+    async def test_the_label_of_the_selected_programme_goes_down(self) -> None:
+        api, _, _, button = self._washer({"WM_WD": {"COTTON": "Cotone"}})
+        await button.async_press()
+        self.assertEqual("Cotone", api.bodies[0]["prStr"])
+
+    async def test_without_a_translation_the_raw_key_goes(self) -> None:
+        for labels in (None, {"WM_WD": {"DELICATE": "Delicati"}}):
+            with self.subTest(labels=labels):
+                api, _, _, button = self._washer(labels)
+                await button.async_press()
+                self.assertEqual("PROGRAMS.WM.COTTON", api.bodies[0]["prStr"])
+
+    async def test_a_favourite_keeps_its_own_name(self) -> None:
+        api, _, categories, button = self._washer({"WM_WD": {"COTTON": "Cotone"}})
+        categories["cotton"].favourite_name = "Jeans di Luca"
+        await button.async_press()
+        self.assertEqual("Jeans di Luca", api.bodies[0]["prStr"])
+
+
+def _prescribing_appliance(api=None, rules=None, favourite=False):
+    """A REAL engine startProgram whose two categories prescribe different things.
+
+    `delicate` PINS extraRinse1 to 1 and temp to 60 (a value its own merged control cannot
+    render); `cotton` leaves both settable. The shadow reports the finished cycle, as a real
+    machine does between programmes.
+    """
+    from custom_components.addhon.client.engine.commands import HonCommand
+
+    appliance = _WireAppliance(api or _WireApi())
+    categories: dict = {}
+
+    cotton = {"parameters": {
+        "extraRinse1": {"typology": "enum", "category": "command", "mandatory": 1,
+                        "defaultValue": "0", "enumValues": ["0", "1"]},
+        "spinSpeed": {"typology": "enum", "category": "command", "mandatory": 1,
+                      "defaultValue": "1400", "enumValues": ["0", "400", "1400"]},
+        "temp": {"typology": "enum", "category": "command", "mandatory": 1,
+                 "defaultValue": "40", "enumValues": ["20", "40"]},
+        "delayTime": {"typology": "range", "category": "command", "mandatory": 0,
+                      "defaultValue": "0", "minimumValue": "0", "maximumValue": "180",
+                      "incrementValue": "30"},
+    }}
+    delicate = {"parameters": {
+        "extraRinse1": {"typology": "fixed", "category": "command", "mandatory": 1,
+                        "fixedValue": "1"},
+        "spinSpeed": {"typology": "enum", "category": "command", "mandatory": 1,
+                      "defaultValue": "400", "enumValues": ["0", "400", "1400"]},
+        "temp": {"typology": "fixed", "category": "command", "mandatory": 1,
+                 "fixedValue": "60"},
+        "delayTime": {"typology": "range", "category": "command", "mandatory": 0,
+                      "defaultValue": "60", "minimumValue": "0", "maximumValue": "180",
+                      "incrementValue": "30"},
+    }}
+    if rules:
+        delicate["parameters"]["programRules"] = {"category": "rule", "fixedValue": rules}
+    for name, attributes in (("cotton", cotton), ("delicate", delicate)):
+        categories[name] = HonCommand(
+            "startProgram", attributes, appliance, categories=categories,
+            category_name=f"PROGRAMS.WM.{name.upper()}",
+        )
+    if favourite:
+        # What `HonCommandLoader._add_favourites` builds: a copy of the base category
+        # carrying the user's saved values and a fixed `favourite="1"` marker.
+        from custom_components.addhon.client.engine.parameter.fixed import HonParameterFixed
+
+        saved = copy_module.copy(categories["cotton"])
+        saved.parameters["favourite"] = HonParameterFixed(
+            "favourite", {"typology": "fixed", "category": "command", "fixedValue": "1"},
+            "parameters",
+        )
+        saved.parameters["extraRinse1"].value = "1"
+        categories["MyFav"] = saved
+    appliance.commands["startProgram"] = categories["cotton"]
+    return appliance, categories
+
+
+class PrescribedReadTest(unittest.IsolatedAsyncioTestCase):
+    """With a programme selected and an option untouched, the controls show what THAT
+    programme prescribes instead of the finished cycle's reading.
+
+    This is the half issue #98 asks for, and the reason it could not ship before: the
+    payload carried whatever an earlier Start had left in the category, so displaying the
+    schema would have promised something the wire did not keep. The Start path now rebuilds
+    the selected category from its schema, so the two agree again.
+    """
+
+    def _switch(self, appliance, attributes, pending=None, options=None):
+        from custom_components.addhon import switch
+
+        coordinator = FakeCoordinator(
+            {"washer-1": {"type": "WM", "name": "W", "appliance": appliance,
+                          "attributes": attributes, "settings": {}}}
+        )
+        coordinator.pending_programs = {"washer-1": pending} if pending else {}
+        coordinator.pending_options = {"washer-1": dict(options)} if options else {}
+        desc = switch.HonProgramOptionSwitchDescription(
+            key="extra_rinse_1", param="extraRinse1", types=("WM", "WD")
+        )
+        entity = switch.HonProgramOptionSwitch(coordinator, "washer-1", desc, FakeClient())
+        entity.hass = FakeHass()
+        return entity
+
+    def _select(self, appliance, attributes, param, pending=None):
+        from custom_components.addhon import select as select_mod
+
+        coordinator = FakeCoordinator(
+            {"washer-1": {"type": "WM", "name": "W", "appliance": appliance,
+                          "attributes": attributes, "settings": {}}}
+        )
+        coordinator.pending_programs = {"washer-1": pending} if pending else {}
+        coordinator.pending_options = {}
+        desc = select_mod.HonProgramOptionSelectDescription(
+            key=param, param=param, translation_key=param, types=("WM", "WD")
+        )
+        entity = select_mod.HonProgramOptionSelect(coordinator, "washer-1", desc, FakeClient())
+        entity.hass = FakeHass()
+        return entity
+
+    def _number(self, appliance, attributes, pending=None):
+        from custom_components.addhon import number as number_mod
+
+        coordinator = FakeCoordinator(
+            {"washer-1": {"type": "WM", "name": "W", "appliance": appliance,
+                          "attributes": attributes, "settings": {}}}
+        )
+        coordinator.pending_programs = {"washer-1": pending} if pending else {}
+        coordinator.pending_options = {}
+        desc = number_mod.HonProgramOptionNumberDescription(
+            key="delay_time", param="delayTime", translation_key="delay_time",
+            types=("WM", "WD")
+        )
+        entity = number_mod.HonProgramOptionNumber(coordinator, "washer-1", desc, FakeClient())
+        entity.hass = FakeHass()
+        return entity
+
+    async def test_a_pinned_option_reads_as_the_programme_prescribes(self) -> None:
+        appliance, _ = _prescribing_appliance()
+        entity = self._switch(appliance, {"extraRinse1": "0"}, pending="delicate")
+        self.assertTrue(entity.is_on)
+
+    async def test_the_buffer_still_wins_over_the_prescription(self) -> None:
+        appliance, _ = _prescribing_appliance()
+        entity = self._switch(appliance, {"extraRinse1": "0"}, pending="delicate",
+                              options={"extraRinse1": "0"})
+        self.assertFalse(entity.is_on)
+
+    async def test_without_a_selection_the_device_reading_stands(self) -> None:
+        appliance, _ = _prescribing_appliance()
+        entity = self._switch(appliance, {"extraRinse1": "0"})
+        self.assertFalse(entity.is_on)
+
+    async def test_a_favourite_shows_the_value_it_saved(self) -> None:
+        # A favourite IS the user's configuration; its schema node is the base programme's
+        # and would report something the favourite never meant.
+        appliance, _ = _prescribing_appliance(favourite=True)
+        entity = self._switch(appliance, {"extraRinse1": "0"}, pending="MyFav")
+        self.assertTrue(entity.is_on)
+
+    async def test_a_settable_option_reads_the_programmes_default(self) -> None:
+        appliance, _ = _prescribing_appliance()
+        entity = self._select(appliance, {"spinSpeed": "1400"}, "spinSpeed", pending="delicate")
+        self.assertEqual("400", entity.current_option)
+
+    async def test_the_prescription_is_the_schema_and_not_a_past_choice(self) -> None:
+        # The load-bearing distinction (analysis 8.5.1). A previous Start of this same
+        # programme left 1400 inside the category and nothing resets it outside the Start
+        # path, so reading `value` would report the user's own past choice as the
+        # programme's prescription -- a subtler version of the bug #98 reports.
+        appliance, categories = _prescribing_appliance()
+        categories["delicate"].parameters["spinSpeed"].value = "1400"
+        entity = self._select(appliance, {"spinSpeed": "0"}, "spinSpeed", pending="delicate")
+        self.assertEqual("400", entity.current_option)
+
+    async def test_a_pinned_option_offers_only_its_value(self) -> None:
+        # #112: `delicate` pins temp to 60, which the merged control does not offer. The
+        # app shows a pinned option locked at its value (setVisibility, apk2
+        # decomp.txt:1394296); the select used to fall back to another programme's list and
+        # read `unknown` (Eco 40-60 pins spin to 1400 on a real HW80).
+        appliance, _ = _prescribing_appliance()
+        entity = self._select(appliance, {"temp": "40"}, "temp", pending="delicate")
+        self.assertEqual(["60"], entity.options)
+        self.assertEqual("60", entity.current_option)
+
+    async def test_a_pinned_option_follows_the_running_programme(self) -> None:
+        # Nothing selected: the control describes the active category, i.e. what the
+        # machine last ran or is running.
+        appliance, categories = _prescribing_appliance()
+        appliance.commands["startProgram"] = categories["delicate"]
+        entity = self._select(appliance, {"temp": "60"}, "temp")
+        self.assertEqual(["60"], entity.options)
+        self.assertEqual("60", entity.current_option)
+
+    async def test_a_favourite_offers_the_pinned_value_it_saved(self) -> None:
+        # PR #120 review (greptile): a favourite IS the user's configuration, so its saved
+        # value is what the option holds -- `_prescribed_raw` reads it, and the app fills
+        # the highest-precedence slot with it (@3617979). Offering the base programme's
+        # pin instead read `unknown` and, once picked, replaced the saved setting.
+        from custom_components.addhon.client.engine.parameter.fixed import HonParameterFixed
+
+        appliance, categories = _prescribing_appliance()
+        saved = copy_module.copy(categories["delicate"])
+        saved.parameters["favourite"] = HonParameterFixed(
+            "favourite", {"typology": "fixed", "category": "command", "fixedValue": "1"},
+            "parameters",
+        )
+        saved.parameters["temp"].value = "40"
+        categories["FavDelicate"] = saved
+        entity = self._select(appliance, {"temp": "20"}, "temp", pending="FavDelicate")
+        self.assertEqual(["40"], entity.options)
+        self.assertEqual("40", entity.current_option)
+
+    async def test_a_settable_programme_gets_its_list_back(self) -> None:
+        appliance, _ = _prescribing_appliance()
+        entity = self._select(appliance, {"temp": "40"}, "temp", pending="delicate")
+        self.assertEqual(["60"], entity.options)
+        entity.coordinator.pending_programs["washer-1"] = "cotton"
+        self.assertEqual(["20", "40"], entity.options)
+
+    async def test_a_pinned_sentinel_keeps_the_merged_list(self) -> None:
+        # A wash-only programme pins dryLevel to the "0" sentinel, which the select never
+        # shows: offering it alone would leave no option, so the control stays as it was.
+        from custom_components.addhon import select as select_mod
+        from custom_components.addhon.client.engine.parameter.enum import HonParameterEnum
+        from custom_components.addhon.client.engine.parameter.fixed import HonParameterFixed
+
+        appliance, categories = _prescribing_appliance()
+        categories["cotton"].parameters["dryLevel"] = HonParameterEnum(
+            "dryLevel", {"typology": "enum", "category": "command", "mandatory": 1,
+                         "defaultValue": "1", "enumValues": ["0", "1", "2"]}, "parameters",
+        )
+        categories["delicate"].parameters["dryLevel"] = HonParameterFixed(
+            "dryLevel", {"typology": "fixed", "category": "command", "fixedValue": "0"},
+            "parameters",
+        )
+        coordinator = FakeCoordinator(
+            {"washer-1": {"type": "WD", "name": "W", "appliance": appliance,
+                          "attributes": {}, "settings": {}}}
+        )
+        coordinator.pending_programs = {"washer-1": "delicate"}
+        coordinator.pending_options = {}
+        desc = select_mod.HonProgramOptionSelectDescription(
+            key="dry_level", param="dryLevel", translation_key="dry_level",
+            types=("WM", "WD"), drop=("", "0", "11"),
+        )
+        entity = select_mod.HonProgramOptionSelect(coordinator, "washer-1", desc, FakeClient())
+        entity.hass = FakeHass()
+        self.assertEqual(["1", "2"], entity.options)
+
+    async def test_a_rule_target_falls_back_to_the_device(self) -> None:
+        # A parameter a rule can move is not described by its schema node: the cascade
+        # fires at Start and the wire would carry something else.
+        appliance, _ = _prescribing_appliance(
+            rules={"spinSpeed": {"temp": {"20": {"typology": "fixed", "fixedValue": "0"}}}}
+        )
+        entity = self._select(appliance, {"spinSpeed": "1400"}, "spinSpeed", pending="delicate")
+        self.assertEqual("1400", entity.current_option)
+
+    async def test_what_the_control_shows_is_what_the_start_transmits(self) -> None:
+        # The invariant the whole design exists for, and the one the withdrawn first
+        # attempt broke: for an option the user never touched, display and payload must
+        # agree. A previous Start left 1400 in the category; the control says 400 and the
+        # wire must carry 400, not the two disagreeing (analysis 8.5.3).
+        from custom_components.addhon.button import HonProgramCommandButton
+
+        api = _WireApi()
+        appliance, categories = _prescribing_appliance(api)
+        categories["delicate"].parameters["spinSpeed"].value = "1400"
+        entity = self._select(appliance, {"spinSpeed": "1400"}, "spinSpeed", pending="delicate")
+        shown = entity.current_option
+
+        coordinator = FakeCoordinator(
+            {"washer-1": {"type": "WM", "name": "W", "appliance": appliance,
+                          "attributes": {}, "settings": {}}}
+        )
+        coordinator.pending_programs = {"washer-1": "delicate"}
+        coordinator.pending_options = {}
+        button = HonProgramCommandButton(
+            coordinator, "washer-1", FakeClient(),
+            command_name="startProgram", unique_suffix="start_program",
+            translation_key="start_program", icon="mdi:play-circle",
+        )
+        button.hass = FakeHass()
+        await button.async_press()
+
+        self.assertEqual("400", shown)
+        self.assertEqual(shown, api.bodies[0]["params"]["spinSpeed"])
+
+    async def test_a_number_reads_the_prescription_when_its_range_holds_it(self) -> None:
+        appliance, _ = _prescribing_appliance()
+        entity = self._number(appliance, {"delayTime": "0"}, pending="delicate")
+        self.assertEqual(60.0, entity.native_value)
+
+
 class CapabilityGateSetupTest(unittest.IsolatedAsyncioTestCase):
     async def test_fixed_param_creates_no_select(self) -> None:
         # The anti-"No disponible" assertion: a fixed/single-value option creates NO
@@ -709,12 +1190,12 @@ class TypeGateDryLevelTest(unittest.IsolatedAsyncioTestCase):
     async def test_wm_uses_wm_label_map(self) -> None:
         entity = await self._dry_level_select("WM", RangeParam(1, 3, 1))
         # WM/WD case 300: 1=extra_dry, 2=cupboard, 3=iron_dry.
-        self.assertEqual(["extra_dry", "cupboard", "iron_dry"], entity._attr_options)
+        self.assertEqual(["extra_dry", "cupboard", "iron_dry"], entity.options)
 
     async def test_td_uses_td_label_map(self) -> None:
         entity = await self._dry_level_select("TD", RangeParam(12, 14, 1))
         # TD case 53: 12=iron_dry, 13=ready_to_wear, 14=cupboard.
-        self.assertEqual(["iron_dry", "ready_to_wear", "cupboard"], entity._attr_options)
+        self.assertEqual(["iron_dry", "ready_to_wear", "cupboard"], entity.options)
 
 
 class DuplicateLabelDisambiguationTest(unittest.IsolatedAsyncioTestCase):
@@ -722,7 +1203,7 @@ class DuplicateLabelDisambiguationTest(unittest.IsolatedAsyncioTestCase):
     label (DRY_LEVEL_LABELS_TD: 1&12->iron_dry, 3&14->cupboard, 4&15->extra_dry). When
     BOTH members are exposed the select must keep them as two DISTINCT options and
     round-trip each raw, not collapse them onto one key (which would drop a code from
-    _attr_options and make _key_to_raw buffer the wrong raw)."""
+    the option list and make _key_to_raw buffer the wrong raw)."""
 
     def _attach(self, entity) -> None:
         entity.hass = FakeHass()
@@ -744,17 +1225,17 @@ class DuplicateLabelDisambiguationTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_colliding_codes_stay_distinct_and_round_trip(self) -> None:
         # 4 and 15 both map to "extra_dry" on TD; both must survive as DISTINCT options.
-        # Mutation-proof: without FIX#4 _attr_options collapses to ["extra_dry"] (len 1)
+        # Mutation-proof: without FIX#4 the option list collapses to ["extra_dry"] (len 1)
         # and _key_to_raw is {"extra_dry": "15"} -> the first two assertions fail and the
         # raw "4" is unreachable / buffers as "15".
         entity, coordinator = self._td_dry_level(SetParam(["4", "15"]))
 
-        self.assertEqual(2, len(entity._attr_options))
-        self.assertEqual(len(entity._attr_options), len(set(entity._attr_options)))
+        self.assertEqual(2, len(entity.options))
+        self.assertEqual(len(entity.options), len(set(entity.options)))
         # Every raw code is reachable through the option keys (injective round-trip map).
         self.assertEqual({"4", "15"}, set(entity._key_to_raw.values()))
 
-        for option in entity._attr_options:
+        for option in entity.options:
             await entity.async_select_option(option)
             # Each option buffers its OWN distinct raw, not a collapsed sibling.
             self.assertEqual(
@@ -769,7 +1250,7 @@ class DuplicateLabelDisambiguationTest(unittest.IsolatedAsyncioTestCase):
         # back as a distinct option (no aliasing of 1 onto 12 or vice versa).
         entity, coordinator = self._td_dry_level(SetParam(["1", "12"]))
 
-        self.assertEqual(2, len(set(entity._attr_options)))
+        self.assertEqual(2, len(set(entity.options)))
         opt_1 = entity._raw_to_key["1"]
         opt_12 = entity._raw_to_key["12"]
         self.assertNotEqual(opt_1, opt_12)
@@ -783,7 +1264,7 @@ class DuplicateLabelDisambiguationTest(unittest.IsolatedAsyncioTestCase):
         # Regression guard: erpayo's TD range [12,13,14] has NO label collision, so the
         # options stay the plain translatable keys (state.<key>), unsuffixed.
         entity, _ = self._td_dry_level(RangeParam(12, 14, 1))
-        self.assertEqual(["iron_dry", "ready_to_wear", "cupboard"], entity._attr_options)
+        self.assertEqual(["iron_dry", "ready_to_wear", "cupboard"], entity.options)
 
 
 class ProgramDependencyTest(unittest.IsolatedAsyncioTestCase):
@@ -816,6 +1297,27 @@ class ProgramDependencyTest(unittest.IsolatedAsyncioTestCase):
         # The stale options from the previous program are gone (entry dropped).
         self.assertNotIn("washer-1", coordinator.pending_options)
         self.assertEqual({}, coordinator.pending_options)
+
+    async def test_selecting_a_program_re_renders_every_option_entity(self) -> None:
+        # PR #103 review (greptile P1): the option controls derive their value set, range and
+        # on/off tokens from the pending program, and their buffered values are cleared on a
+        # change -- neither is visible until something writes their state. Selecting used to
+        # write only THIS select, leaving every option control on the previous program's
+        # choices until the next poll. Mutation-proof: a bare `async_write_ha_state()` leaves
+        # `listener_broadcasts` at 0.
+        from custom_components.addhon.select import HonProgramSelect
+
+        start = RecordingCommand({"program": Param(values={"1": "Cotone", "2": "Sintetici"})})
+        coordinator = FakeCoordinator(_washer({"startProgram": start}))
+        entity = HonProgramSelect(coordinator, "washer-1", FakeClient())
+        self._attach(entity)
+
+        await entity.async_select_option("Sintetici")
+
+        self.assertEqual(1, coordinator.listener_broadcasts)
+        # Still a pure buffer write: no command, no refresh.
+        self.assertEqual(0, start.send_calls)
+        self.assertEqual(0, coordinator.refreshes)
 
     async def test_reselecting_same_program_keeps_pending_options(self) -> None:
         # FIX#1 guard: re-selecting the SAME program is not a change, so the buffered
@@ -952,6 +1454,719 @@ class OptionClearSurvivesNewerWriteTest(unittest.IsolatedAsyncioTestCase):
             coordinator.pending_options,
         )
         self.assertEqual(1, start.send_calls)
+
+
+class CategoryCommand:
+    """Duck-types ``HonCommand`` with real per-program CATEGORIES.
+
+    ``RecordingCommand`` above models a category-less command, which is all the earlier
+    tests needed. Issue #98 lives in the difference: a washer's ``startProgram`` is a dict
+    of one command PER PROGRAM, each with its own ``parameters``, and the entities are
+    built from ``available_settings`` -- the union that keeps the RICHEST variant of each
+    name (``commands.available_settings`` / ``_more_options``). Both are reproduced here so
+    a test can distinguish "the merged superset" from "what this program declares".
+    """
+
+    def __init__(self, categories: dict, active: str) -> None:
+        self.categories = {code: RecordingCommand(params) for code, params in categories.items()}
+        self._active = active
+        self.send_calls = 0
+
+    @property
+    def parameters(self) -> dict:
+        return self.categories[self._active].parameters
+
+    @property
+    def available_settings(self) -> dict:
+        merged: dict = {}
+        for command in self.categories.values():
+            for name, param in command.parameters.items():
+                current = merged.get(name)
+                if current is None or len(getattr(param, "values", []) or []) > len(
+                    getattr(current, "values", []) or []
+                ):
+                    merged[name] = param
+        return merged
+
+    async def send(self) -> None:
+        self.send_calls += 1
+
+
+class SelectedProgramTest(unittest.IsolatedAsyncioTestCase):
+    """Issue #98: every option control must read the schema of the program the user
+    SELECTED, which lives in the pending store -- not the one last STARTED.
+
+    The distinction is the whole bug. ``async_select_option`` buffers the code and swaps no
+    category, and ``HonCommandLoader._set_last_category`` re-points the active command at
+    the last program the cloud accepted, so before this change the controls described a
+    finished cycle. Proven in the 2026-09-08 debug log attached to #98:
+    ``programName='rapid_30_min'`` on all 7 polls while the pending program moved through
+    four others.
+    """
+
+    def _attach(self, entity) -> None:
+        entity.hass = FakeHass()
+
+    def _appliance(self, categories: dict, active: str):
+        command = CategoryCommand(categories, active)
+        appliance = types.SimpleNamespace(commands={"startProgram": command})
+        coordinator = FakeCoordinator(
+            {"washer-1": {"type": "WM", "name": "W", "appliance": appliance,
+                          "attributes": {}, "settings": {}}}
+        )
+        return command, coordinator
+
+    def _select(self, coordinator, param: str, key: str):
+        from custom_components.addhon import select
+
+        desc = select.HonProgramOptionSelectDescription(
+            key=key, param=param, translation_key=key, types=("WM", "WD")
+        )
+        entity = select.HonProgramOptionSelect(coordinator, "washer-1", desc, FakeClient())
+        self._attach(entity)
+        return entity
+
+    def _number(self, coordinator, param: str, key: str):
+        from custom_components.addhon import number
+
+        desc = number.HonProgramOptionNumberDescription(
+            key=key, param=param, translation_key=key, types=("WM", "WD", "TD")
+        )
+        entity = number.HonProgramOptionNumber(coordinator, "washer-1", desc, FakeClient())
+        self._attach(entity)
+        return entity
+
+    def _switch(self, coordinator, param: str, key: str):
+        from custom_components.addhon import switch
+
+        desc = switch.HonProgramOptionSwitchDescription(
+            key=key, param=param, types=("WM", "WD")
+        )
+        entity = switch.HonProgramOptionSwitch(coordinator, "washer-1", desc, FakeClient())
+        self._attach(entity)
+        return entity
+
+    async def test_select_options_follow_the_pending_program(self) -> None:
+        # Mutation-proof: reading the merged superset (or the active command) keeps 5
+        # options for the delicate cycle, so the second assertion fails.
+        command, coordinator = self._appliance(
+            {
+                "cotton": {"spinSpeed": SetParam(["0", "400", "800", "1000", "1200"])},
+                "delicate": {"spinSpeed": SetParam(["0", "400", "600"])},
+            },
+            active="cotton",
+        )
+        entity = self._select(coordinator, "spinSpeed", "spin_speed")
+
+        # Nothing pending: the active command answers, exactly as before this change.
+        self.assertEqual(["0", "400", "800", "1000", "1200"], entity.options)
+
+        coordinator.pending_programs = {"washer-1": "delicate"}
+        self.assertEqual(["0", "400", "600"], entity.options)
+        # The active command is untouched -- only the pending store moved.
+        self.assertIs(command.categories["cotton"].parameters["spinSpeed"],
+                      command.parameters["spinSpeed"])
+
+        # And back: the resolver is not one-way.
+        coordinator.pending_programs = {"washer-1": "cotton"}
+        self.assertEqual(["0", "400", "800", "1000", "1200"], entity.options)
+
+    async def test_select_write_is_validated_against_the_pending_program(self) -> None:
+        from homeassistant.exceptions import HomeAssistantError
+
+        command, coordinator = self._appliance(
+            {
+                "cotton": {"spinSpeed": SetParam(["0", "400", "800", "1000", "1200"])},
+                "delicate": {"spinSpeed": SetParam(["0", "400", "600"])},
+            },
+            active="cotton",
+        )
+        entity = self._select(coordinator, "spinSpeed", "spin_speed")
+        coordinator.pending_programs = {"washer-1": "delicate"}
+
+        # 1200 exists on the cotton cycle only: refused for the selected program instead
+        # of being buffered and rejected later by the engine at Start.
+        with self.assertRaises(HomeAssistantError) as ctx:
+            await entity.async_select_option("1200")
+        self.assertEqual("invalid_setpoint", ctx.exception.translation_key)
+
+        await entity.async_select_option("600")
+        self.assertEqual("600", coordinator.pending_options["washer-1"]["spinSpeed"])
+
+    async def test_number_range_follows_the_pending_program_not_the_last_started(self) -> None:
+        # The exact shape of the #98 log: the machine is idle after `rapid_30_min`, so the
+        # ACTIVE command is that program's, while the user has selected another one.
+        # Mutation-proof: resolving off the active command keeps max at 1410.
+        from homeassistant.exceptions import HomeAssistantError
+
+        command, coordinator = self._appliance(
+            {
+                "rapid_30_min": {"delayTime": RangeParam(0, 1410, 30)},
+                "delicate": {"delayTime": RangeParam(0, 180, 30)},
+            },
+            active="rapid_30_min",
+        )
+        entity = self._number(coordinator, "delayTime", "delay_time")
+        self.assertEqual(1410, entity.native_max_value)
+
+        coordinator.pending_programs = {"washer-1": "delicate"}
+        self.assertEqual(180, entity.native_max_value)
+        self.assertEqual(0, entity.native_min_value)
+        self.assertEqual(30, entity.native_step)
+
+        with self.assertRaises(HomeAssistantError):
+            await entity.async_set_native_value(240)
+        await entity.async_set_native_value(150)
+        self.assertEqual("150", coordinator.pending_options["washer-1"]["delayTime"])
+
+    async def test_switch_tokens_follow_the_pending_program(self) -> None:
+        # A value-pair range is the case that bites: anticrease is [0,1] on one program and
+        # [0,360] on another, and buffering "1" for a program that wants "360" is a value
+        # the engine refuses at Start. Mutation-proof: the merged superset keeps on="360"
+        # for BOTH, so the first assertion fails.
+        command, coordinator = self._appliance(
+            {
+                "cotton": {"anticrease": SetParam(["0", "1"])},
+                "delicate": {"anticrease": SetParam(["0", "360"])},
+            },
+            active="cotton",
+        )
+        entity = self._switch(coordinator, "anticrease", "anticrease")
+
+        await entity.async_turn_on()
+        self.assertEqual("1", coordinator.pending_options["washer-1"]["anticrease"])
+
+        coordinator.pending_programs = {"washer-1": "delicate"}
+        await entity.async_turn_on()
+        self.assertEqual("360", coordinator.pending_options["washer-1"]["anticrease"])
+
+        await entity.async_turn_off()
+        self.assertEqual("0", coordinator.pending_options["washer-1"]["anticrease"])
+
+    async def test_a_program_that_pins_the_option_offers_only_that_value(self) -> None:
+        # #112: a program that declares the option FIXED shows it locked at its value in
+        # the app (setVisibility, apk2 decomp.txt:1394296), so the select offers that one
+        # value. It stays available: hiding it is issue #98's own request and belongs to
+        # the `available` gate. Mutation-proof: the old walk past the pinned candidate
+        # returns the merged ["0", "400", "800"].
+        command, coordinator = self._appliance(
+            {
+                "cotton": {"spinSpeed": SetParam(["0", "400", "800"])},
+                "eco": {"spinSpeed": SetParam(["800"])},
+            },
+            active="cotton",
+        )
+        entity = self._select(coordinator, "spinSpeed", "spin_speed")
+        coordinator.pending_programs = {"washer-1": "eco"}
+        self.assertEqual(["800"], entity.options)
+
+    async def test_a_pinning_program_never_borrows_the_last_started_value_set(self) -> None:
+        # PR #103 review (sourcery-ai + greptile P1): a question about the selected program
+        # is never answered with the active command, which is the last program STARTED and
+        # carries another program's narrower set. Since #112 a pinning program answers with
+        # its own pinned value. Mutation-proof: walking category -> active returns the
+        # active `["0", "400"]` here.
+        command, coordinator = self._appliance(
+            {
+                # The widest variant, so `available_settings` caches THIS one as merged.
+                "cotton": {"spinSpeed": SetParam(["0", "400", "800", "1000"])},
+                "rapid_30_min": {"spinSpeed": SetParam(["0", "400"])},
+                "eco": {"spinSpeed": SetParam(["800"])},
+            },
+            active="rapid_30_min",
+        )
+        entity = self._select(coordinator, "spinSpeed", "spin_speed")
+        # Idle after `rapid_30_min`: with nothing pending the active command still answers.
+        self.assertEqual(["0", "400"], entity.options)
+
+        # A pinning program offers its own value, never the active command's set.
+        coordinator.pending_programs = {"washer-1": "eco"}
+        self.assertEqual(["800"], entity.options)
+
+    async def test_a_program_that_omits_the_option_keeps_the_widest_value_set(self) -> None:
+        # Same rule for total ABSENCE, which is how the real HW80 schema says "this
+        # program has no prewash" (verified on diagnostics/live-2026-06-22/device-WM.json,
+        # whose active category carries no prewash/acquaplus/extraRinse* at all).
+        command, coordinator = self._appliance(
+            {
+                "cotton": {"spinSpeed": SetParam(["0", "400", "800"])},
+                "spin_only": {"temp": SetParam(["0"])},
+            },
+            active="cotton",
+        )
+        entity = self._select(coordinator, "spinSpeed", "spin_speed")
+        coordinator.pending_programs = {"washer-1": "spin_only"}
+        self.assertEqual(["0", "400", "800"], entity.options)
+
+    async def test_an_unresolvable_pending_code_falls_back_to_the_active_command(self) -> None:
+        # A `prCode`-typed program parameter keys the pending store by CODE, not by
+        # category name, so the lookup must miss quietly rather than blank the control.
+        command, coordinator = self._appliance(
+            {
+                "cotton": {"spinSpeed": SetParam(["0", "400", "800"])},
+                "delicate": {"spinSpeed": SetParam(["0", "400"])},
+            },
+            active="cotton",
+        )
+        entity = self._select(coordinator, "spinSpeed", "spin_speed")
+
+        for pending in ("115", "", None, "_"):
+            coordinator.pending_programs = {"washer-1": pending}
+            self.assertEqual(
+                ["0", "400", "800"], entity.options, f"pending={pending!r}"
+            )
+
+    async def test_a_category_less_command_is_unaffected(self) -> None:
+        # Regression guard for every non-program appliance: `HonCommand.categories`
+        # answers `{"_": self}` there, and a pending code must not resolve against that
+        # placeholder.
+        start = RecordingCommand({"spinSpeed": SetParam(["0", "400", "800"])})
+        coordinator = FakeCoordinator(_washer({"startProgram": start}))
+        entity = self._select(coordinator, "spinSpeed", "spin_speed")
+        coordinator.pending_programs = {"washer-1": "delicate"}
+        self.assertEqual(["0", "400", "800"], entity.options)
+
+
+class DishwasherPlatformSetupTest(unittest.IsolatedAsyncioTestCase):
+    """Issue #106, per platform: the dishwasher reaches each setup gate, and the gate decides.
+
+    `DW in APPLIANCE_PROGRAM_GROUP` alone protects the constant, not the four places that
+    read it: a platform rewritten to test its own tuple would leave that assertion green
+    and the dishwasher without the control (PR #108 review). So every case below runs the
+    real `async_setup_entry` twice, once as a dishwasher and once as a type outside the
+    group with the SAME commands, and requires the entity in the first and not the
+    second. That pairing is what makes the gate itself the thing under test.
+    """
+
+    _OUTSIDER = "OV"  # declares startProgram in real life, and is not in the group
+
+    async def _keys(self, platform, commands: dict, app_type: str, attributes: dict | None = None) -> set:
+        from custom_components.addhon.const import DOMAIN
+
+        coordinator = FakeCoordinator(_washer(commands, attributes, app_type=app_type))
+        hass = FakeHass({DOMAIN: {"entry-1": {"coordinator": coordinator, "client": FakeClient()}}})
+        added: list = []
+        # `options` because number.py reads the experimental toggle off the entry; the
+        # shared FakeEntry predates any number test in this file and has none.
+        entry = FakeEntry()
+        entry.options = {}
+        await platform.async_setup_entry(hass, entry, added.extend)
+        added = [e for e in added if not getattr(e, "_addhon_account", False)]
+        self._last = added
+        return {getattr(e, "_attr_translation_key", None) for e in added}
+
+    async def test_start_and_stop_buttons(self) -> None:
+        from custom_components.addhon import button
+
+        commands = {"startProgram": RecordingCommand(), "stopProgram": RecordingCommand()}
+        dw = await self._keys(button, commands, "DW")
+        self.assertTrue({"start_program", "stop_program"} <= dw, dw)
+        outsider = await self._keys(button, commands, self._OUTSIDER)
+        self.assertFalse({"start_program", "stop_program"} & outsider, outsider)
+
+    async def test_delayed_start_number_with_the_dishwasher_bounds(self) -> None:
+        from custom_components.addhon import number
+
+        # 0..1410 step 5: the XS 6B0S3FSB's own delayTime, read off the #106 dump. The
+        # washers are step 30; nothing in the catalogue encodes a step, so the bound has
+        # to come from the schema, and this checks that it does.
+        commands = {"startProgram": RecordingCommand({"delayTime": RangeParam(0, 1410, 5)})}
+        dw = await self._keys(number, commands, "DW")
+        self.assertIn("delay_time", dw)
+        entity = next(e for e in self._last if getattr(e, "_attr_translation_key", None) == "delay_time")
+        self.assertEqual(
+            (0.0, 1410.0, 5.0),
+            (float(entity.native_min_value), float(entity.native_max_value), float(entity.native_step)),
+        )
+        outsider = await self._keys(number, commands, self._OUTSIDER)
+        self.assertNotIn("delay_time", outsider)
+
+    async def test_program_select_and_basket_select(self) -> None:
+        from custom_components.addhon import select
+
+        commands = {"startProgram": RecordingCommand({
+            "program": Param(values={"eco": "eco", "rapid_20": "rapid_20"}),
+            "diverterLevel": SetParam(["0", "1", "2", "6"]),
+        })}
+        dw = await self._keys(select, commands, "DW")
+        self.assertTrue({"program", "diverter_level"} <= dw, dw)
+        basket = next(e for e in self._last if getattr(e, "_attr_translation_key", None) == "diverter_level")
+        # "0" is the app's OFF (`getDiverterLevelLabel` @decomp.txt:5037045): four choices.
+        self.assertEqual(["off", "upper", "lower", "both"], list(basket.options))
+        outsider = await self._keys(select, commands, self._OUTSIDER)
+        self.assertFalse({"program", "diverter_level"} & outsider, outsider)
+
+    async def test_the_basket_select_reads_off_when_no_basket_is_picked(self) -> None:
+        # The #106 beta2 report: `diverterLevel` is "0" in the shadow and in every
+        # programme's default, and the select showed `unknown` for it.
+        from custom_components.addhon import select
+
+        commands = {"startProgram": RecordingCommand({
+            "program": Param(values={"eco": "eco", "rapid_20": "rapid_20"}),
+            "diverterLevel": SetParam(["0", "1", "2", "6"]),
+        })}
+        await self._keys(select, commands, "DW", {"diverterLevel": "0"})
+        basket = next(e for e in self._last if getattr(e, "_attr_translation_key", None) == "diverter_level")
+        self.assertEqual("off", basket.current_option)
+
+
+class _DwWireApi:
+    """Like `_WireApi`, and also keeps the ancillary group: `functionalId` travels there."""
+
+    def __init__(self) -> None:
+        self.bodies: list[dict] = []
+
+    async def send_command(
+        self, appliance, name, params, ancillary, category, *, wire_command=None, energy_label=True
+    ) -> bool:
+        self.bodies.append({
+            "name": name, "params": dict(params), "ancillary": dict(ancillary), "category": category,
+        })
+        return True
+
+
+# `model_attributes` of the #106 dishwasher that decide the half-load/basket coupling
+# (`isHalfLoadWithDiverter` @decomp.txt:4493117): `halfLoadPro` in `option`, and H-type.
+_DW_COUPLED_MODEL = {
+    "option": "openDoor|express|tabStatus|extraDry|halfLoadPro|hygiene|intensive|openDoorCommand|totalCare",
+    "optCompatibility": "e30=",
+}
+
+
+def _dw_categories(api, basket: bool = False):
+    """Two REAL dishwasher startProgram categories, prescriptions read off the #106 dump.
+
+    `eco` (functionalId 2) leaves every option settable; `rapid_20` (functionalId 18) pins
+    ecoExpress, extraDry, hygiene and intensive at 0 and leaves halfLoad, openDoor and
+    tabStatus free. Distinct enough that a Start sending the wrong category's schema shows
+    up in the body. `functionalId` sits in `ancillaryParameters`, where the app looks for it
+    (`startProgram[P].ancillaryParameters.functionalId.fixedValue`, eight call sites in the
+    decompiled app).
+
+    ``basket=True`` adds the real `diverterLevel` enum to every category, a third one,
+    `quick`, whose programme pins `halfLoad` at 0, and the model attributes that couple the
+    two on this dishwasher.
+    """
+    from custom_components.addhon.client.engine.commands import HonCommand
+
+    appliance = _WireAppliance(api)
+    categories: dict = {}
+
+    def _toggle(settable: bool) -> dict:
+        if settable:
+            return {"typology": "range", "category": "command", "mandatory": 1,
+                    "minimumValue": 0, "maximumValue": 1, "incrementValue": 1, "defaultValue": 0}
+        return {"typology": "fixed", "category": "command", "mandatory": 1, "fixedValue": "0"}
+
+    def _category(name: str, functional_id: str, pinned: set) -> None:
+        options = ("ecoExpress", "halfLoad", "extraDry", "hygiene", "intensive", "openDoor", "tabStatus")
+        parameters = {opt: _toggle(opt not in pinned) for opt in options}
+        parameters["onOffStatus"] = {"typology": "fixed", "category": "command", "mandatory": 1, "fixedValue": "1"}
+        if basket:
+            parameters["diverterLevel"] = {"typology": "enum", "category": "command", "mandatory": 1,
+                                           "enumValues": ["0", "1", "2", "6"], "defaultValue": "0"}
+        attributes = {
+            "parameters": parameters,
+            "ancillaryParameters": {
+                "functionalId": {"typology": "fixed", "category": "cluster", "mandatory": 1,
+                                 "fixedValue": functional_id},
+            },
+        }
+        categories[name] = HonCommand(
+            "startProgram", attributes, appliance, categories=categories,
+            category_name=f"PROGRAMS.DW.{name.upper()}",
+        )
+
+    _category("eco", "2", set())
+    _category("rapid_20", "18", {"ecoExpress", "extraDry", "hygiene", "intensive"})
+    if basket:
+        _category("quick", "99", {"halfLoad"})
+        appliance.model_attributes = dict(_DW_COUPLED_MODEL)
+    appliance.commands["startProgram"] = categories["eco"]
+    return appliance, categories
+
+
+class DishwasherStartOnTheWireTest(unittest.IsolatedAsyncioTestCase):
+    """Issue #106: what a dishwasher Start actually hands to the cloud (PR #108 review).
+
+    Nothing has been sent to a real dishwasher yet. This is the part of that gap that can
+    be closed without one: the real engine, the real category swap, the real button, and
+    the body exactly as `send_command` receives it.
+    """
+
+    def _button(self, appliance, pending_program, pending_options=None):
+        from custom_components.addhon.button import HonProgramCommandButton
+
+        coordinator = FakeCoordinator(
+            {"dw-1": {"type": "DW", "name": "Dishwasher", "appliance": appliance,
+                      "attributes": {}, "settings": {}}}
+        )
+        coordinator.pending_programs = {"dw-1": pending_program}
+        coordinator.pending_options = {"dw-1": dict(pending_options)} if pending_options else {}
+        button = HonProgramCommandButton(
+            coordinator, "dw-1", FakeClient(),
+            command_name="startProgram", unique_suffix="start_program",
+            translation_key="start_program", icon="mdi:play-circle",
+        )
+        button.hass = FakeHass()
+        return button
+
+    async def test_the_selected_programme_travels_with_its_own_identity(self) -> None:
+        api = _DwWireApi()
+        appliance, _ = _dw_categories(api)
+        await self._button(appliance, "rapid_20", {"halfLoad": "1", "tabStatus": "1"}).async_press()
+        body = api.bodies[0]
+        self.assertEqual("startProgram", body["name"])
+        # The swap happened: the functionalId is rapid_20's, not the active eco's. This is
+        # the number the compatibility matrix is keyed by, so a wrong one here would make
+        # every future constraint check read the wrong programme's row.
+        self.assertEqual("18", body["ancillary"]["functionalId"])
+        self.assertEqual("1", body["params"]["halfLoad"])
+        self.assertEqual("1", body["params"]["tabStatus"])
+        self.assertEqual("1", body["params"]["onOffStatus"])
+
+    async def test_an_option_the_programme_pins_is_sent_at_the_pin(self) -> None:
+        # rapid_20 pins these four at 0. Nothing was buffered for them, and what leaves
+        # must be the programme's prescription, not a leftover from the active category.
+        api = _DwWireApi()
+        appliance, _ = _dw_categories(api)
+        await self._button(appliance, "rapid_20", {"halfLoad": "1"}).async_press()
+        params = api.bodies[0]["params"]
+        for pinned in ("ecoExpress", "extraDry", "hygiene", "intensive"):
+            self.assertEqual("0", params[pinned], pinned)
+
+    async def test_a_picked_basket_sends_half_load_on(self) -> None:
+        api = _DwWireApi()
+        appliance, _ = _dw_categories(api, basket=True)
+        await self._button(appliance, "eco", {"diverterLevel": "1"}).async_press()
+        params = api.bodies[0]["params"]
+        self.assertEqual("1", params["diverterLevel"])
+        self.assertEqual("1", params["halfLoad"])
+
+    async def test_no_basket_sends_half_load_off(self) -> None:
+        # A leftover half-load choice without a basket: the app would send 0.
+        api = _DwWireApi()
+        appliance, _ = _dw_categories(api, basket=True)
+        await self._button(appliance, "eco", {"halfLoad": "1"}).async_press()
+        params = api.bodies[0]["params"]
+        self.assertEqual("0", params["diverterLevel"])
+        self.assertEqual("0", params["halfLoad"])
+
+    async def test_a_programme_that_pins_half_load_keeps_its_pin(self) -> None:
+        api = _DwWireApi()
+        appliance, _ = _dw_categories(api, basket=True)
+        await self._button(appliance, "quick", {"diverterLevel": "6"}).async_press()
+        params = api.bodies[0]["params"]
+        self.assertEqual("6", params["diverterLevel"])
+        self.assertEqual("0", params["halfLoad"])
+
+    async def test_an_uncoupled_model_sends_half_load_as_chosen(self) -> None:
+        api = _DwWireApi()
+        appliance, _ = _dw_categories(api, basket=True)
+        del appliance.model_attributes
+        await self._button(appliance, "eco", {"diverterLevel": "1", "halfLoad": "0"}).async_press()
+        params = api.bodies[0]["params"]
+        self.assertEqual("1", params["diverterLevel"])
+        self.assertEqual("0", params["halfLoad"])
+
+    async def test_eco_carries_its_options_and_its_own_identity(self) -> None:
+        api = _DwWireApi()
+        appliance, _ = _dw_categories(api)
+        await self._button(appliance, "eco", {"ecoExpress": "1", "extraDry": "1"}).async_press()
+        body = api.bodies[0]
+        self.assertEqual("2", body["ancillary"]["functionalId"])
+        self.assertEqual("1", body["params"]["ecoExpress"])
+        self.assertEqual("1", body["params"]["extraDry"])
+
+
+class DishwasherUserFlowOnTheWireTest(unittest.IsolatedAsyncioTestCase):
+    """Issue #106, the whole user path: pick a programme, set options, press Start.
+
+    `DishwasherStartOnTheWireTest` above writes the pending buffers by hand, so the program
+    select and the option switches are never exercised and a regression in how THEY fill
+    the buffers would pass it (PR #108 review, greptile). Here the real select, the real
+    switches and the real button share one coordinator -- the buffers are attributes of
+    it -- and nothing is written to them except by the entities themselves. The
+    transmitted category is checked alongside the fields, since it is what tells the cloud
+    which programme to run.
+    """
+
+    def _coordinator(self, appliance):
+        coordinator = FakeCoordinator(
+            {"dw-1": {"type": "DW", "name": "Dishwasher", "appliance": appliance,
+                      "attributes": {}, "settings": {}}}
+        )
+        coordinator.hass = FakeHass()
+        return coordinator
+
+    @staticmethod
+    def _live(entity):
+        entity.hass = FakeHass()
+        entity.async_write_ha_state = lambda: None
+        return entity
+
+    async def _run(self, programme: str, switches_on: tuple) -> dict:
+        from custom_components.addhon import switch as switch_mod
+        from custom_components.addhon.button import HonProgramCommandButton
+        from custom_components.addhon.select import HonProgramSelect
+
+        api = _DwWireApi()
+        appliance, _ = _dw_categories(api)
+        coordinator = self._coordinator(appliance)
+
+        program_select = self._live(HonProgramSelect(coordinator, "dw-1", FakeClient()))
+        self.assertIn(programme, program_select.options)
+        await program_select.async_select_option(programme)
+
+        for key in switches_on:
+            desc = next(d for d in switch_mod._PROGRAM_OPTION_SWITCHES if d.key == key)
+            entity = self._live(switch_mod.HonProgramOptionSwitch(coordinator, "dw-1", desc, FakeClient()))
+            await entity.async_turn_on()
+
+        start = self._live(HonProgramCommandButton(
+            coordinator, "dw-1", FakeClient(),
+            command_name="startProgram", unique_suffix="start_program",
+            translation_key="start_program", icon="mdi:play-circle",
+        ))
+        await start.async_press()
+        self.assertEqual(1, len(api.bodies))
+        return api.bodies[0]
+
+    async def test_a_picked_programme_and_its_options_reach_the_wire(self) -> None:
+        body = await self._run("rapid_20", ("half_load", "tabs"))
+        self.assertEqual("startProgram", body["name"])
+        # The category is rapid_20's although eco was the active one: the select's choice
+        # survived all the way to the swap.
+        self.assertEqual("PROGRAMS.DW.RAPID_20", body["category"])
+        self.assertEqual("18", body["ancillary"]["functionalId"])
+        self.assertEqual("1", body["params"]["halfLoad"])
+        self.assertEqual("1", body["params"]["tabStatus"])
+        # Options the switches never touched, and that rapid_20 pins, go out at the pin.
+        for pinned in ("ecoExpress", "extraDry", "hygiene", "intensive"):
+            self.assertEqual("0", body["params"][pinned], pinned)
+
+    async def test_the_active_programme_picked_again_keeps_its_category(self) -> None:
+        body = await self._run("eco", ("eco_express", "extra_dry"))
+        self.assertEqual("PROGRAMS.DW.ECO", body["category"])
+        self.assertEqual("2", body["ancillary"]["functionalId"])
+        self.assertEqual("1", body["params"]["ecoExpress"])
+        self.assertEqual("1", body["params"]["extraDry"])
+        self.assertEqual("0", body["params"]["halfLoad"])
+
+
+
+class _ResettableParam(Param):
+    """A Param with the engine's `reset()` back to a schema default."""
+
+    def __init__(self, value, default, typology="range") -> None:
+        super().__init__(value)
+        self.typology = typology
+        self._default = default
+        self.reset_calls = 0
+
+    def reset(self) -> None:
+        self.reset_calls += 1
+        self.value = self._default
+
+
+class ExclusiveOptionsTest(unittest.IsolatedAsyncioTestCase):
+    """Issue #112: quick wash and intensive exclude each other, as in the app's UI."""
+
+    def _switch(self, coordinator, param: str, key: str):
+        from custom_components.addhon import switch
+
+        desc = switch.HonProgramOptionSwitchDescription(key=key, param=param, types=("WM", "WD"))
+        entity = switch.HonProgramOptionSwitch(coordinator, "washer-1", desc, FakeClient())
+        entity.hass = FakeHass()
+        return entity
+
+    def _coordinator(self, fast="1", intensive="0", extra=None):
+        params = {
+            "fastMode": RangeParam(0, 1, 1, value=fast),
+            "intensiveMode": RangeParam(0, 1, 1, value=intensive),
+        }
+        params.update(extra or {})
+        return FakeCoordinator(_washer({"startProgram": RecordingCommand(params)}))
+
+    async def test_turning_intensive_on_buffers_quick_wash_off(self) -> None:
+        # cottons_eu on the Candy: fastMode defaults to "1", intensiveMode is settable.
+        coordinator = self._coordinator(fast="1")
+        await self._switch(coordinator, "intensiveMode", "intensive_mode").async_turn_on()
+        self.assertEqual(
+            {"washer-1": {"intensiveMode": "1", "fastMode": "0"}}, coordinator.pending_options
+        )
+
+    async def test_turning_off_touches_nothing_else(self) -> None:
+        coordinator = self._coordinator(fast="1", intensive="1")
+        await self._switch(coordinator, "intensiveMode", "intensive_mode").async_turn_off()
+        self.assertEqual({"washer-1": {"intensiveMode": "0"}}, coordinator.pending_options)
+
+    async def test_the_last_one_turned_on_wins(self) -> None:
+        coordinator = self._coordinator(fast="0")
+        fast = self._switch(coordinator, "fastMode", "fast_mode")
+        intensive = self._switch(coordinator, "intensiveMode", "intensive_mode")
+        await fast.async_turn_on()
+        await intensive.async_turn_on()
+        await fast.async_turn_on()
+        self.assertEqual(
+            {"washer-1": {"fastMode": "1", "intensiveMode": "0"}}, coordinator.pending_options
+        )
+
+    async def test_a_sibling_already_at_zero_or_absent_is_left_alone(self) -> None:
+        # The UI rewrites only a present sibling whose value is not "0".
+        coordinator = self._coordinator(
+            fast="0", extra={"strongStatus": RangeParam(0, 1, 1, value="0")}
+        )
+        await self._switch(coordinator, "intensiveMode", "intensive_mode").async_turn_on()
+        self.assertEqual({"washer-1": {"intensiveMode": "1"}}, coordinator.pending_options)
+
+
+class KeepFreshHiddenAtStartTest(unittest.TestCase):
+    """Issue #112: where the app hides Keep Fresh, a Start sends the programme's value."""
+
+    def _run(self, category, params, platform="HQD", options=None):
+        from custom_components.addhon.program_options import drop_hidden_keep_fresh
+
+        appliance = types.SimpleNamespace(model_attributes={"platform": platform})
+        command = types.SimpleNamespace(category=category)
+        return drop_hidden_keep_fresh(
+            appliance, command, params, options or {"permanentPressStatus": "1", "temp": "40"}
+        )
+
+    def test_hqd_checkup_drops_the_buffered_choice_and_resets(self) -> None:
+        keep_fresh = _ResettableParam("1", "0")
+        options = self._run("hqd_checkup", {"permanentPressStatus": keep_fresh})
+        self.assertEqual({"temp": "40"}, options)
+        self.assertEqual("0", keep_fresh.value)
+        self.assertEqual(1, keep_fresh.reset_calls)
+
+    def test_the_same_programme_off_hqd_keeps_it(self) -> None:
+        keep_fresh = _ResettableParam("1", "0")
+        options = self._run("hqd_checkup", {"permanentPressStatus": keep_fresh}, platform="CHG")
+        self.assertIn("permanentPressStatus", options)
+        self.assertEqual(0, keep_fresh.reset_calls)
+
+    def test_an_ordinary_programme_keeps_it(self) -> None:
+        options = self._run("hqd_cottons", {"permanentPressStatus": _ResettableParam("1", "0")})
+        self.assertEqual({"permanentPressStatus": "1", "temp": "40"}, options)
+
+    def test_a_shown_fresh_air_hides_it_on_any_platform(self) -> None:
+        fresh_air = _ResettableParam("0", "0", typology="range")
+        options = self._run(
+            "cottons",
+            {"permanentPressStatus": _ResettableParam("1", "0"), "freshAirStatus": fresh_air},
+            platform="CHG",
+        )
+        self.assertNotIn("permanentPressStatus", options)
+
+    def test_a_fixed_zero_fresh_air_does_not(self) -> None:
+        fresh_air = _ResettableParam("0", "0", typology="fixed")
+        options = self._run(
+            "cottons",
+            {"permanentPressStatus": _ResettableParam("1", "0"), "freshAirStatus": fresh_air},
+            platform="CHG",
+        )
+        self.assertIn("permanentPressStatus", options)
 
 
 if __name__ == "__main__":

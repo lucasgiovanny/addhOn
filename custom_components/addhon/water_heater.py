@@ -60,6 +60,8 @@ child lock, sterilization, per-mode setpoints) -- not because they duplicate thi
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
+from functools import partial
 
 from homeassistant.components.water_heater import (
     WaterHeaterEntity,
@@ -72,7 +74,8 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .base_entity import HonBaseEntity, coordinator_data_map
-from .const import APPLIANCE_HW, APPLIANCE_WH, DOMAIN
+from .command_dispatch import async_dispatch_patch
+from .const import APPLIANCE_HW, APPLIANCE_WH, CONF_ENABLE_EXPERIMENTAL, DOMAIN
 from .debug_utils import command_names, redact_id
 from .hon_commands import (
     async_send_command,
@@ -97,6 +100,14 @@ from .program_options import (
     startprogram_machmode_map,
     startprogram_program_codes,
     startprogram_program_param,
+)
+from .hpwh import (
+    HPWH_SETTINGS_COMMAND,
+    appliance_series,
+    boost_auto_off_due,
+    boost_block,
+    boost_patch,
+    controls_supported,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -173,6 +184,9 @@ async def async_setup_entry(
     entry_data = hass.data[DOMAIN][entry.entry_id]
     coordinator = entry_data["coordinator"]
     client = entry_data["client"]
+    if bool((getattr(entry, "options", None) or {}).get(CONF_ENABLE_EXPERIMENTAL, False)):
+        auto_off = _BoostAutoOff(hass, entry, coordinator, client)
+        entry.async_on_unload(coordinator.async_add_listener(auto_off.handle_update))
     entities: list[HonWaterHeater] = []
     for appliance_id, data in coordinator_data_map(coordinator).items():
         app_type = data.get("type")
@@ -773,3 +787,141 @@ class HonWaterHeater(HonBaseEntity, WaterHeaterEntity):
                 translation_key="command_error",
                 translation_placeholders={"error": str(err)},
             ) from err
+
+
+# Upstream #113: switch boost off at the target, as the app's dashboard does.
+
+
+def _settings(appliance):
+    commands = getattr(appliance, "commands", None) or {}
+    return commands.get(HPWH_SETTINGS_COMMAND)
+
+
+def _has_boost(appliance) -> bool:
+    """The boost switch's own gate: the schema declares the parameter the app writes."""
+    settings = _settings(appliance)
+    return "boostStatus" in (getattr(settings, "parameters", None) or {})
+
+
+def _read(attributes: object, key: str) -> object:
+    """One shadow attribute, read like `HonBaseEntity._get_attr`'s first lookup step:
+    `attributes[key]`, its `.value` when it has one, and "" as None."""
+    if not isinstance(attributes, Mapping):
+        return None
+    value = attributes.get(key)
+    if value is None:
+        return None
+    if hasattr(value, "value"):
+        value = value.value
+    return None if value == "" else value
+
+
+class _BoostAutoOff:
+    """Switch boost off once the water is at the target, as the app's dashboard does.
+
+    The app does it in a `useEffect` of `HPWHDashboard` (apk2
+    decomp.txt:2327096-2327135), so only while that screen is open. Here it runs on
+    every coordinator update, at any hour.
+
+    It belongs to the config entry, not to an entity, so it keeps working when the
+    water heater entity is disabled or was never created.
+
+    D7, one successful send per episode. An episode is the water standing at one
+    numeric target. It ends only when the water leaves the target (`temp != tempSel`,
+    or either missing or unreadable) or when `tempSel` changes. A local `boostStatus`
+    "0" does NOT end it: the dispatcher writes that "0" into the shadow itself when a
+    send succeeds, so ending the episode there made a stale cloud "1" look like a new
+    boost and switched it off again on every poll.
+
+    A failed send is retried on the following updates, at most `_MAX_ATTEMPTS` sends
+    per episode and never two at once (PR #117 review): one transient failure no longer
+    leaves the boost on, and a cloud that keeps refusing costs three warnings, not one
+    a minute.
+
+    It sends only where the manual boost switch would (`boost_block`: no active error,
+    remote control allowed, heater on, no vacation), which the app's own effect does
+    not check (PR #117 review). A refused update costs no attempt.
+    """
+
+    _MAX_ATTEMPTS = 3
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, coordinator, client) -> None:
+        self._hass = hass
+        self._entry = entry
+        self._coordinator = coordinator
+        self._client = client
+        # {appliance_id: the episode of the numeric tempSel the water stands at}
+        self._episodes: dict[str, _Episode] = {}
+
+    def handle_update(self) -> None:
+        for appliance_id, data in coordinator_data_map(self._coordinator).items():
+            if not isinstance(data, Mapping) or data.get("type") != APPLIANCE_HW:
+                continue
+            appliance = data.get("appliance")
+            if not _has_boost(appliance) or not controls_supported(appliance_series(appliance)):
+                continue
+            get = partial(_read, data.get("attributes"))
+            temp, target = _number(get("temp")), _number(get("tempSel"))
+            if temp is None or target is None or temp != target:
+                self._episodes.pop(appliance_id, None)
+                continue
+            # Before the boost check (PR #118 review): a new target ends the episode
+            # whatever boostStatus says, or a later boost back at the old target would
+            # find that episode still done.
+            episode = self._episodes.get(appliance_id)
+            if episode is None or episode.target != target:
+                episode = self._episodes[appliance_id] = _Episode(target)
+            if not boost_auto_off_due(get):
+                continue
+            if episode.done or episode.in_flight or episode.attempts >= self._MAX_ATTEMPTS:
+                continue
+            if boost_block(get, turning_on=False) is not None:
+                continue
+            episode.in_flight = True
+            episode.attempts += 1
+            self._entry.async_create_background_task(
+                self._hass, self._send(appliance, episode), name="addhon_hpwh_boost_auto_off"
+            )
+
+    async def _send(self, appliance, episode: _Episode) -> None:
+        try:
+            await async_dispatch_patch(
+                self._hass, self._client, appliance, boost_patch(False)
+            )
+        except Exception as err:  # noqa: BLE001 - nobody awaits this task
+            # An automatic send has no user to show the error to; log it.
+            if episode.attempts >= self._MAX_ATTEMPTS:
+                _LOGGER.warning(
+                    "Heat-pump water heater: automatic boost off failed (attempt %d of %d, "
+                    "giving up until the water leaves the target): %s",
+                    episode.attempts, self._MAX_ATTEMPTS, err,
+                )
+            else:
+                _LOGGER.warning(
+                    "Heat-pump water heater: automatic boost off failed (attempt %d of %d, "
+                    "retried on the next update): %s",
+                    episode.attempts, self._MAX_ATTEMPTS, err,
+                )
+        else:
+            episode.done = True
+        finally:
+            episode.in_flight = False
+
+
+class _Episode:
+    """One stay of the water at one target: how the automatic boost off went there."""
+
+    __slots__ = ("target", "attempts", "in_flight", "done")
+
+    def __init__(self, target: float) -> None:
+        self.target = target
+        self.attempts = 0
+        self.in_flight = False
+        self.done = False
+
+
+def _number(raw) -> float | None:
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None

@@ -51,6 +51,17 @@ class HonParameterProgram(HonParameterEnum):
         else:
             raise ValueError(f"Allowed values: {self.values} But was: {value}")
 
+    def reset(self) -> None:
+        """No-op: this parameter has no schema to go back to.
+
+        It is a VIEW over the command's categories and is built on an EMPTY attributes dict
+        (`super().__init__(key, {}, group)`), so the inherited `reset()` -- which re-runs
+        `_set_attributes()` -- would seed `_value` with the enum's fabricated "0" and blank
+        `_typology`, and `name_for_code` trusts both. The selected program is not a value
+        the schema prescribes: it is the choice the rebuild happens BECAUSE of
+        (`HonCommand.rebuild_from_schema`).
+        """
+
     @property
     def values(self) -> list[str]:
         values = [v for v in self._programs if all(f not in v for f in self._FILTER)]
@@ -131,9 +142,11 @@ class HonParameterProgram(HonParameterEnum):
         fall back to the unambiguous base program. That fallback is today's behaviour, so
         a mismatch is never a regression.
 
-        `position` is the appliance-reported `prPosition`, the tie-breaker the hOn app
-        itself uses (`findCurrentProgramNameFromPrCodeAndPrPosition`, decomp.txt:2705620,
-        which ANDs prCode and prPosition). It is accepted here but deliberately applied
+        `position` is the appliance-reported `prPosition`, the tie-breaker the hOn app's
+        washer dashboard uses in its last fallback (`createCardFromShadows`, 2.27.9
+        decomp.txt:2628490, 2.30.7 apk2 @2586342, which ANDs prCode and prPosition; the
+        similarly named `findCurrentProgramNameFromPrCodeAndPrPosition` @2705620 belongs to
+        the oven, not the washer). It is accepted here but deliberately applied
         under a STRICT-NARROWING rule -- used only when prCode+prPosition select exactly
         ONE category -- so it can only ever turn an ambiguous answer into a precise one,
         never change an already-unambiguous one. That rule also makes it self-limiting in

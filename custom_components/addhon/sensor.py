@@ -85,6 +85,7 @@ from .const import (
     TD_ATTR_CYCLES,
     TUMBLE_DRYER_PHASE_MAP,
     WASHING_PHASE_MAP,
+    WASHING_PHASE_MAP_HQD,
     WH_PHASE_MAP,
     WM_ATTR_CURRENT_ENERGY,
     WM_ATTR_CURRENT_WATER,
@@ -112,6 +113,7 @@ from .air_purifier import (
     normalize_error,
 )
 from .debug_utils import redact_id
+from .hpwh import HPWH_STATES, heat_pump_state
 from .hon_commands import (
     find_settings_param,
     param_range,
@@ -265,11 +267,33 @@ def _as_text(raw) -> str | None:
     return None if raw is None else str(raw)
 
 
-def _phase_wash(raw) -> str | None:
-    """prPhase -> washing-phase ENUM key (None if missing/unknown)."""
+# The app's SKIP_PHASE marker in both washer tables (const.WASHING_PHASE_MAP*).
+_PHASE_SKIP = "phase_skip"
+
+
+def wash_phase(raw, hqd: bool = False) -> str | None:
+    """prPhase -> washing-phase ENUM key, as the app's `getAppliancePhaseFromParameters`.
+
+    `hqd` picks the HQD-platform table (#112). A SKIP_PHASE entry shows the phase of the
+    previous number, one step back and no further, as the app does (apk2
+    decomp.txt:1361214-1361228). None if missing or unknown.
+    """
     if raw is None:
         return None
-    return WASHING_PHASE_MAP.get(str(raw))
+    try:
+        number = int(float(raw))
+    except (TypeError, ValueError):
+        return None
+    table = WASHING_PHASE_MAP_HQD if hqd else WASHING_PHASE_MAP
+    key = table.get(str(number))
+    if key == _PHASE_SKIP:
+        key = table.get(str(number - 1))
+    return None if key == _PHASE_SKIP else key
+
+
+def _phase_wash(raw) -> str | None:
+    """prPhase -> washing-phase ENUM key on the standard table (None if missing/unknown)."""
+    return wash_phase(raw)
 
 
 def _phase_dry(raw) -> str | None:
@@ -393,7 +417,10 @@ _PHASE_WASH = HonSensorEntityDescription(
     icon="mdi:washing-machine",
     attr_key=WM_ATTR_PROGRAM_PHASE,
     device_class=SensorDeviceClass.ENUM,
-    options=sorted(set(WASHING_PHASE_MAP.values())),
+    # Both tables: the platform is per appliance, the options per description.
+    options=sorted(
+        (set(WASHING_PHASE_MAP.values()) | set(WASHING_PHASE_MAP_HQD.values())) - {_PHASE_SKIP}
+    ),
     value_fn=_phase_wash,
 )
 _PHASE_DRY = HonSensorEntityDescription(
@@ -1817,6 +1844,10 @@ async def async_setup_entry(
                 # spotting it needs the appliance's write command -- a value_fn only
                 # ever sees the number itself (#75).
                 entity_class = HonMyZoneTempSensor
+            elif description is _PHASE_WASH:
+                # The table depends on the model's platform, which a value_fn cannot
+                # see (#112).
+                entity_class = HonWashPhaseSensor
             elif app_type == APPLIANCE_AP:
                 entity_class = HonAirPurifierSensor
             else:
@@ -1865,6 +1896,16 @@ async def async_setup_entry(
                     HonHobZoneRemainingTime(coordinator, appliance_id, zone)
                 )
                 created.append(f"remaining_time_zone{zone}")
+        # Heat-pump water heater state: the app derives it from power, mode,
+        # temperatures, sterilization, errors and the eco windows together (#113).
+        # Gated on the two attributes every branch of the derivation reads.
+        if (
+            app_type == APPLIANCE_HW
+            and "onOffStatus" in attributes
+            and "machMode" in attributes
+        ):
+            entities.append(HonHeatPumpStateSensor(coordinator, appliance_id))
+            created.append(HonHeatPumpStateSensor.KEY)
         _LOGGER.debug(
             "Sensor debug: '%s' (type=%s, id=%s) -> %d/%d sensors %s",
             data.get("name", "Haier"),
@@ -1971,6 +2012,27 @@ class HonProgramNameSensor(HonSensor):
             self._appliance_data.get("type"), raw
         )
         return label or raw
+
+
+class HonWashPhaseSensor(HonSensor):
+    """Washer / washer-dryer phase, read off the table of the model's platform (#112).
+
+    The app picks `prPhaseToWashingPhaseSuperDrum` on the HQD platform and the standard
+    table elsewhere (`getAppliancePhaseFromParameters`, apk2 decomp.txt:1361041), and the
+    platform is a model attribute (`applianceModel.attributes.platform`), which the
+    description's `value_fn` never sees -- it only gets the number.
+    """
+
+    @property
+    def _hqd(self) -> bool:
+        attributes = getattr(self._appliance, "model_attributes", None)
+        if not isinstance(attributes, dict):
+            return False
+        return str(attributes.get("platform") or "").strip().upper() == "HQD"
+
+    @property
+    def native_value(self):
+        return wash_phase(self._get_attr(self.entity_description.attr_key), self._hqd)
 
 
 class HonMyZoneTempSensor(HonSensor):
@@ -2308,6 +2370,47 @@ class HonHobZoneRemainingTime(HonBaseEntity, SensorEntity):
             return int(hours) * 60 + int(minutes)
         except (ValueError, TypeError, OverflowError):
             return None
+
+
+class HonHeatPumpStateSensor(HonBaseEntity, SensorEntity):
+    """State of a heat-pump water heater (HW) as the hOn app shows it (#113).
+
+    DERIVED: `hpwh.heat_pump_state` rebuilds the app's `getActiveStatus` over power,
+    mode, the two temperatures, sterilization, errors and the eco windows, so no
+    single attribute carries it. The eco schedule depends on the time of day, which
+    is read at each coordinator update: a window that opens between two updates shows
+    on the next one.
+    """
+
+    KEY = "heat_pump_state"
+    _attr_translation_key = KEY
+    _attr_icon = "mdi:water-boiler"
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = sorted(HPWH_STATES)
+
+    def __init__(self, coordinator, appliance_id: str) -> None:
+        super().__init__(coordinator, appliance_id)
+        self._attr_unique_id = f"{appliance_id}_{self.KEY}"
+
+    @property
+    def _series(self) -> str | None:
+        attributes = getattr(self._appliance, "model_attributes", None)
+        if not isinstance(attributes, dict):
+            return None
+        series = attributes.get("series")
+        return str(series).strip().lower() if series else None
+
+    @staticmethod
+    def _now():
+        # Local time: the eco windows are wall-clock times on the appliance's panel.
+        # Lazy import, for the same reason as HonLastRefreshSensor._now.
+        from homeassistant.util import dt as dt_util
+
+        return dt_util.now()
+
+    @property
+    def native_value(self) -> str | None:
+        return heat_pump_state(self._get_attr, self._now(), self._series)
 
 
 class HonDebugStatusSensor(HonAccountEntity, SensorEntity):

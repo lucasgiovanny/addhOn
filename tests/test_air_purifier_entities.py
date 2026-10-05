@@ -586,6 +586,12 @@ class AirPurifierBinaryTableTest(unittest.TestCase):
                 # shared derivation the water_heater entity uses -- see
                 # test_water_heater's drift guard.
                 ("HW", "vacation_active"),
+                # Washer maintenance: `drumCleaning` / `filterCleaning` are the
+                # statistics counter `{tot, count, remaining, percentage}`, not a flag.
+                ("WM", "drum_clean_needed"),
+                ("WM", "filter_clean_needed"),
+                ("WD", "drum_clean_needed"),
+                ("WD", "filter_clean_needed"),
             }
             # The hob's per-zone fault reads through `has_problem` because "no
             # error" has three spellings on that device; the flex-bridge flag has

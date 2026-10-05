@@ -29,6 +29,12 @@ from datetime import datetime, timezone
 from typing import Any
 
 from . import device as _device
+from .command_catalog import (
+    CommandCatalogFetch,
+    CommandCatalogRequest,
+    CommandCatalogResponseError,
+    extract_command_catalog,
+)
 from .connection import HonConnection
 from .parse import APPLIANCE_LIST_PATH, parse_appliance_list, probe_appliance_list
 from .tokens import token_person_account_id
@@ -37,6 +43,21 @@ from ...debug_utils import redact_identity, safe_key_names, structure_only
 from ...error_codes import APPLIANCE_LIST_EMPTY, classify
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _redacted_body(data: dict[str, Any]) -> Any:
+    """A send body as the debug log may show it: `redact_identity`, plus `prStr`.
+
+    `attributes.prStr` is what a washer start names its programme with, and for a
+    favourite that is the user's own text (issue #112). Masked here and only here:
+    the key is not an identity key, and a fridge's `parameters.prStr` (a catalog
+    key) stays readable in every log.
+    """
+    redacted = redact_identity(data)
+    attributes = redacted.get("attributes") if isinstance(redacted, dict) else None
+    if isinstance(attributes, dict) and "prStr" in attributes:
+        attributes["prStr"] = "***"
+    return redacted
 
 
 def _command_timestamp() -> str:
@@ -362,37 +383,27 @@ class HonApi:
                 _LOGGER.warning("hOn appliance response shape: <unreadable>", exc_info=True)
         return appliances
 
-    async def load_commands(self, appliance: Any) -> dict:
-        params: dict[str, Any] = {
-            "applianceType": appliance.appliance_type,
-            "applianceModelId": appliance.appliance_model_id,
-            "macAddress": appliance.mac_address,
-            "os": _device.OS,
-            "appVersion": _device.APP_VERSION,
-            "code": appliance.code,
-        }
-        if firmware_id := appliance.info.get("eepromId"):
-            params["firmwareId"] = firmware_id
-        if firmware_version := appliance.info.get("fwVersion"):
-            params["fwVersion"] = firmware_version
-        if series := appliance.info.get("series"):
-            params["series"] = series
-        url = f"{API_URL}/commands/v1/retrieve"
-        async with self._connection.get(url, params=params) as response:
+    async def fetch_command_catalog(
+        self, request: CommandCatalogRequest
+    ) -> CommandCatalogFetch:
+        """Fetch and structurally validate one command catalog."""
+        async with self._connection.get(
+            f"{API_URL}/commands/v1/retrieve", params=request.params()
+        ) as response:
             data = await response.json(content_type=None)
-        payload = data.get("payload") if isinstance(data, dict) else None
-        # Error-branch on any invalid shape (non-dict or empty payload) -> {}. The pop
-        # below REMOVES resultCode from the returned dict (the parser does not want it
-        # in the command entries) while validating it.
-        if not isinstance(payload, dict) or not payload:
-            # data is the raw cloud response (mirrors the device context: macAddress,
-            # etc.) and this ERROR is never gated -> redact identity before logging.
-            _LOGGER.error("hOn load_commands: invalid payload: %s", redact_identity(data))
+            status = getattr(response, "status", None)
+        return extract_command_catalog(data, status=status, request=request)
+
+    async def load_commands(
+        self, appliance: Any, language: str = "en"
+    ) -> dict[str, Any]:
+        """Compatibility wrapper returning the historical mapping-or-empty shape."""
+        request = CommandCatalogRequest.from_appliance(appliance, language)
+        try:
+            return (await self.fetch_command_catalog(request)).payload
+        except CommandCatalogResponseError as error:
+            _LOGGER.error("hOn command catalog rejected: %s", error.probe.as_dict())
             return {}
-        if payload.pop("resultCode", None) != "0":
-            _LOGGER.error("hOn load_commands: resultCode != 0: %s", redact_identity(data))
-            return {}
-        return payload
 
     async def load_command_history(self, appliance: Any) -> list:
         url = f"{API_URL}/commands/v1/appliance/{appliance.mac_address}/history"
@@ -483,20 +494,45 @@ class HonApi:
         parameters: dict[str, Any],
         ancillary_parameters: dict[str, Any],
         program_name: str = "",
+        *,
+        wire_command: str | None = None,
+        energy_label: bool | str = True,
+        program_label: str | None = None,
     ) -> bool:
+        """POST one command body.
+
+        `energy_label`: True puts `energyLabel: "0"` in `attributes`, False leaves
+        the key out, and a string is sent as the value (a washer start on the HQD
+        platform, where the command computes it as the app does -- issue #112).
+
+        `program_label`: the programme's name as `attributes.prStr`, which only a
+        washer start carries (issue #112). A favourite's name is the user's own
+        text, so the key is masked in the debug logs (`_redacted_body`).
+        """
         timestamp = _command_timestamp()
+        # `dryLevel` reaches the cloud for washer-dryers and tumble dryers only: the
+        # app's transport stringifies it for TD/WD and drops it for every other type
+        # (decomp.txt:554239-554338), whatever the schema says. Two real washing-machine
+        # bodies from the official app (2.27.9 and 2.29.8) carry none although the WM
+        # schema declares it, fixed "0" and mandatory.
+        if appliance.appliance_type not in ("WD", "TD") and "dryLevel" in parameters:
+            parameters = {k: v for k, v in parameters.items() if k != "dryLevel"}
+        attributes: dict[str, Any] = {"channel": "mobileApp", "origin": "standardProgram"}
+        if energy_label:
+            attributes["energyLabel"] = "0" if energy_label is True else energy_label
+        if program_label:
+            attributes["prStr"] = program_label
         data: dict[str, Any] = {
             "macAddress": appliance.mac_address,
             "timestamp": timestamp,
-            "commandName": command,
+            # The name on the wire can differ from this integration's command name:
+            # the heat-pump water heater's `settings` goes out as `setParameters`,
+            # which is what the app sends (send_profiles.HPWH).
+            "commandName": wire_command or command,
             "transactionId": f"{appliance.mac_address}_{timestamp}",
             "applianceOptions": appliance.options,
             "device": self._connection.device.payload(mobile=True),
-            "attributes": {
-                "channel": "mobileApp",
-                "origin": "standardProgram",
-                "energyLabel": "0",
-            },
+            "attributes": attributes,
             "ancillaryParameters": ancillary_parameters,
             "parameters": parameters,
             "applianceType": appliance.appliance_type,
@@ -504,24 +540,37 @@ class HonApi:
         if command == "startProgram" and program_name:
             data["programName"] = program_name.upper()
         url = f"{API_URL}/commands/v1/send"
-        async with self._connection.post(url, json=data) as response:
-            json_data = await response.json(content_type=None)
-            payload = json_data.get("payload") if isinstance(json_data, dict) else None
-            if isinstance(payload, dict) and payload.get("resultCode") == "0":
-                return True
-            # The request payload (data) carries macAddress, transactionId (= MAC)
-            # and device.mobileId; the response may echo them too. Log only the
-            # command + resultCode at ERROR (no identity, always emitted), and the
-            # full REDACTED payload/response at DEBUG (gated) for troubleshooting.
-            result_code = payload.get("resultCode") if isinstance(payload, dict) else None
-            _LOGGER.error(
-                "hOn send_command failed: command=%s resultCode=%s", command, result_code
-            )
+        try:
+            async with self._connection.post(url, json=data) as response:
+                json_data = await response.json(content_type=None)
+                payload = json_data.get("payload") if isinstance(json_data, dict) else None
+                if isinstance(payload, dict) and payload.get("resultCode") == "0":
+                    return True
+                # The request payload (data) carries macAddress, transactionId (= MAC)
+                # and device.mobileId; the response may echo them too. Log only the
+                # command + resultCode at ERROR (no identity, always emitted), and the
+                # full REDACTED payload/response at DEBUG (gated) for troubleshooting.
+                result_code = payload.get("resultCode") if isinstance(payload, dict) else None
+                _LOGGER.error(
+                    "hOn send_command failed: command=%s resultCode=%s", command, result_code
+                )
+                _LOGGER.debug(
+                    "hOn send_command failed payload (redacted)=%s response=%s",
+                    _redacted_body(data),
+                    redact_identity(json_data),
+                )
+        except Exception:
+            # A 5xx never reaches the resultCode branch: the connection raises first
+            # (`_intercept`), and the caller logs the error without the body. Issue #99's
+            # beta4 500 had to be pinned on `dryTime: null` by inference, because the
+            # payload that caused it was nowhere in the log. Same redaction and gating
+            # as above; the exception goes on unchanged.
             _LOGGER.debug(
-                "hOn send_command failed payload (redacted)=%s response=%s",
-                redact_identity(data),
-                redact_identity(json_data),
+                "hOn send_command raised: command=%s payload (redacted)=%s",
+                command,
+                _redacted_body(data),
             )
+            raise
         return False
 
     async def close(self) -> None:

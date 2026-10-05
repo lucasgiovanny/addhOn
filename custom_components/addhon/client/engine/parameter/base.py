@@ -9,6 +9,8 @@ which the rules drive the parameters; the commands+rules cluster interoperates w
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any, Callable
 
 
@@ -49,10 +51,61 @@ class HonParameter:
         A declared "0" counts, hence the comparison against None/"" rather than a
         truthiness test -- a numeric 0 default is a value the schema asked for.
         """
-        return any(
-            self._attributes.get(name) not in (None, "")
-            for name in ("defaultValue", "fixedValue")
-        )
+        return self.schema_value is not None
+
+    @property
+    def schema_value(self) -> Any | None:
+        """What the SCHEMA prescribes for this parameter, or None if it prescribes nothing.
+
+        `fixedValue` first, then `defaultValue`, which is the hOn app's own order: its
+        `setValue` reads `dictionaryParameter.fixedValue ?? dictionaryParameter.defaultValue`
+        off the selected program's schema node (decomp.txt:1778771-1778793, analysed in
+        apk/analysis/issue98-99-program-options-and-wd-dry.md section 8).
+
+        This is deliberately NOT `value`, and the difference is the whole point. `value` is
+        LIVE state: the Start path writes the user's chosen options straight into the
+        selected category's parameters and never undoes them on success (button.py), the
+        command-history recovery seeds the last-started category from the cloud, and a
+        favourite category is loaded from the values the user saved. So `value` answers
+        "what does this parameter currently hold", which for a program the user has run
+        before is their own past choice. Only the untouched `_attributes` node still answers
+        "what does this PROGRAM prescribe" -- it is the schema as received and nothing ever
+        writes to it.
+
+        Returns the RAW schema value, uninterpreted: subclasses that normalize `value`
+        normalize this the same way (see HonParameterEnum), so the two stay comparable
+        against `values`. None means the node declared neither field -- which is a real
+        shape (an enum that lists `enumValues` purely so a client can render a control) and
+        must not be confused with the "0" the subclasses fabricate to keep `value` non-None.
+
+        The fixed-before-default order can in principle disagree with what THIS engine would
+        send: `HonParameterEnum` seeds its value from `defaultValue` alone and ignores
+        `fixedValue`, so an enum declaring both would be reported here as the former and
+        transmitted as the latter (PR #104 review, sourcery-ai). It is left as it is, and
+        the reason is evidence rather than preference: across every schema this repository
+        holds -- 5348 parameter nodes in apk/dump/, tests/fixtures/ and diagnostics/ --
+        `fixedValue` appears on `typology: fixed` nodes and on nothing else. Zero enum and
+        zero range nodes carry it, and zero fixed nodes carry a `defaultValue`, so the
+        conflicting shape has never been produced by the cloud. Branching on it would add an
+        untestable path to hide a value from a case that does not occur; if one ever does,
+        the divergence belongs in the enum's own seeding, not here.
+        """
+        for name in ("fixedValue", "defaultValue"):
+            declared = self._attributes.get(name)
+            if declared not in (None, ""):
+                return declared
+        return None
+
+    @property
+    def schema_node(self) -> Mapping[str, Any]:
+        """The schema node exactly as the cloud sent it, read-only.
+
+        For a reader that needs what the subclasses normalise away: the raw ORDER of
+        `enumValues` (HonParameterEnum appends a `defaultValue` the list omits, and a
+        rule can replace its values), or `fixedValue` on its own rather than
+        `schema_value`'s fixed-then-default. Same node `schema_value` reads.
+        """
+        return MappingProxyType(self._attributes)
 
     @property
     def value(self) -> str | float:
@@ -98,12 +151,33 @@ class HonParameter:
         return self._group
 
     def add_trigger(self, value: str, func: Callable[[Any], None], data: Any) -> None:
-        # Normalize both sides like `check_trigger` does: `_value` may be numeric
-        # (range/int) while the trigger value is always a string, so a raw `==`
-        # would miss `1 == "1"` and skip the immediate-fire for a param whose
-        # default already equals the trigger value.
-        if str(self._value).lower() == str(value).lower():
-            func(data)
+        """Register `func` to run when this parameter is SET to `value`. Never fires here.
+
+        pyhOn also fired the rule on registration whenever the parameter's default
+        already equalled the trigger value, so a rule could apply at COMMAND-BUILD time,
+        before anything had changed. The app has no such step: its only generic
+        `programRules` pass is `updateProgramRulesParameters` (decomp.txt:1028648), it
+        runs while building the program list, it reads the trigger value off the
+        APPLIANCE RECORD (`activeAppliance[getMappedParamName(trigger)]`,
+        decomp.txt:1028738-1028740), and it only assigns a value -- it never narrows a
+        parameter's value set.
+
+        That build-time fire broke every wash-and-dry program of every washer-dryer
+        (issue #99). `dryOption` is an ancillary descriptor that defaults to "0" and
+        carries the rule `dryLevel <- dryOption==0 -> "0"`; the app never reads it (it is
+        not a field of the appliance record), while we flatten ancillaryParameters into
+        the same `parameters` dict, so the rule fired on construction and collapsed
+        `dryLevel` from its real enum to ["0"] before the user ever saw an entity -- the
+        cycle then started as wash-only. In the app's own bundled catalogue all 72
+        categories carrying that rule are W+D or W+D+S, i.e. exactly the programs that
+        CAN dry: it is the starting position of the dry switch, not a ban.
+
+        Rules that depend on the device's current state still apply: the shadow sync and
+        every entity write go through the value setters, and `check_trigger` runs on each
+        accepted write. Static device config keeps its own build-time pass in
+        `HonRuleSet._apply_config_rules` ($installationType), which is the record-keyed
+        mechanism the app actually has.
+        """
         self._triggers.setdefault(value, []).append((func, data))
 
     def check_trigger(self, value: str | float) -> None:
