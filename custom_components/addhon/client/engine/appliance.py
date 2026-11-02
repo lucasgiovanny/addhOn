@@ -322,6 +322,7 @@ class HonAppliance:
             else:
                 self._attributes.setdefault("parameters", {})[name] = HonAttribute(values)
         self._attributes |= attributes
+        self.normalize_shadow()
         # Authoritative connectivity = lastConnEvent.category (app model
         # ApplianceConnectionState, see apk/analysis/per-type-derivations.md #5).
         # Updating `_connection` here on every poll keeps the per-type layers that zero
@@ -380,6 +381,12 @@ class HonAppliance:
             observe_shadow_read(self)
         except Exception:
             _LOGGER.debug("Delivery check failed", exc_info=True)
+
+    def normalize_shadow(self) -> None:
+        """Let the per-type layer fix shadow values in place; run after every merge."""
+        params = self._attributes.get("parameters")
+        if self._extra and isinstance(params, dict):
+            self._extra.normalize_parameters(params)
 
     async def load_statistics(self) -> None:
         self._statistics = await self.api.load_statistics(self)

@@ -732,6 +732,22 @@ class PublishReceivedTest(unittest.TestCase):
         self.assertEqual(app.synced, ["settings"])
         self.assertEqual(hon.notified, 1)
 
+    def test_appliancestatus_normalizes_shadow_before_sync(self) -> None:
+        topic = "haier/things/MAC/event/appliancestatus/update"
+        order: list[str] = []
+
+        class NormalizingAppliance(FakeAppliance):
+            def normalize_shadow(self) -> None:
+                order.append("normalize")
+
+            def sync_params_to_command(self, name: str) -> None:
+                order.append(f"sync:{name}")
+
+        app = NormalizingAppliance(topic)
+        m, _ = self._client(app)
+        m._on_message(_packet(topic, {"parameters": [{"parName": "temp", "parValue": "131"}]}))
+        self.assertEqual(order, ["normalize", "sync:settings"])
+
     _LOGGER_NAME = "custom_components.addhon.client.transport.mqtt"
 
     def test_non_dict_parameter_skipped_valid_applied(self) -> None:

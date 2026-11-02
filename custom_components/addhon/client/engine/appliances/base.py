@@ -6,6 +6,7 @@
 Per-type hooks on the appliance state:
 - `attributes(data)`: post-processes the shadow (adds derived fields).
 - `settings(result)`: tweaks the settings dict (default: no-op).
+- `normalize_parameters(params)`: fixes shadow values in place (default: no-op).
 
 `parent` is the appliance (duck-typed): it needs `.settings`, `.connection`.
 The VALUES in `data["parameters"][...]` are `HonAttribute`s (native): we read them
@@ -104,3 +105,6 @@ class ApplianceExtra:
 
     def settings(self, settings: dict[str, Any]) -> dict[str, Any]:
         return settings
+
+    def normalize_parameters(self, params: dict[str, Any]) -> None:
+        """Fix shadow values in place after every merge, REST or MQTT (default: no-op)."""

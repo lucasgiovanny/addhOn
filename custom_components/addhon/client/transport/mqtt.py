@@ -467,6 +467,9 @@ class NativeMqttClient:
                     # couple this transport module to the engine's HonAttribute.
                     if name in params:
                         params[name].update(parameter)
+                normalize = getattr(appliance, "normalize_shadow", None)
+                if callable(normalize):
+                    normalize()
                 appliance.sync_params_to_command("settings")
                 try:
                     observe_mqtt_update(appliance, observed_values)

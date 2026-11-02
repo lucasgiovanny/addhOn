@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any, Optional, Type
 
-from . import dw, ov, ref, td, wc, wd, wh, wm
+from . import dw, hw, ov, ref, td, wc, wd, wh, wm
 from .base import ApplianceExtra
 
 # key = appliance_type.lower()
@@ -23,8 +23,8 @@ _REGISTRY: dict[str, Type[ApplianceExtra]] = {
     "wc": wc.Appliance,
     "wd": wd.Appliance,
     "wh": wh.Appliance,
-    # HW (heat pump water heater) shares the WH logic: active = onOffStatus==1.
-    "hw": wh.Appliance,
+    # HW (heat pump water heater) extends WH: active = onOffStatus==1, plus setpoint normalization.
+    "hw": hw.Appliance,
     "wm": wm.Appliance,
 }
 
