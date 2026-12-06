@@ -95,6 +95,9 @@ APPLIANCE_LIST = budget(1)
 # load_attributes. load_statistics moved to the first coordinator refresh, which redoes
 # it anyway. The budget keeps a third hop of headroom for a lazy re-auth in between.
 APPLIANCE_ONE = budget(3)
+# One read of one appliance's context, asked by a push at the start or the end of a
+# cycle (transport/mqtt.py, issue #130): a single GET.
+CYCLE_READ = budget(1)
 
 # What ONE lazy sign-in can add to the request that triggers it: `_check_headers`
 # tries the refresh first and, when that leaves the tokens unusable, falls back to the
@@ -135,6 +138,13 @@ CLOSE = 15
 # sign-in allowance too. It used to be the bare 60s run cap, which truncated exactly
 # the re-login it was waiting for.
 COMMAND = cap(budget(1))
+# The Virtual Wine Cellar probe of a diagnostics download (issue #149): two GETs in
+# sequence, each of which may re-login inline like a command.
+CELLAR_PROBE = cap(budget(2))
+# The troubleshooting text of one appliance error: one GET, which may re-login inline.
+# One appliance's context read again after a command (B7-3): the same.
+COMMAND_REFRESH = cap(CYCLE_READ)
+TROUBLESHOOTING = cap(budget(1))
 # One appliance polled by the coordinator (hon_client._update_appliance_sync).
 APPLIANCE_POLL = cap(APPLIANCE_ONE)
 # Config-flow validation: minimal=True, no MQTT, no per-appliance loads -> a lazy

@@ -222,6 +222,8 @@ class HonWaterHeater(HonBaseEntity, WaterHeaterEntity):
     # boiler icon instead of letting it follow the running mode.
     _attr_name = None
     _attr_translation_key = "water_heater"
+    # Both spellings: 2026.12 reads the native_* names, older releases only the plain ones.
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_temperature_unit = UnitOfTemperature.CELSIUS
 
     def __init__(self, coordinator, appliance_id: str, client=None) -> None:
@@ -379,12 +381,20 @@ class HonWaterHeater(HonBaseEntity, WaterHeaterEntity):
         return self._live_temp_range[2]
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         return self._float_attr(HW_CURRENT_TEMP_ATTR)
 
     @property
-    def target_temperature(self) -> float | None:
+    def current_temperature(self) -> float | None:
+        return self.native_current_temperature
+
+    @property
+    def native_target_temperature(self) -> float | None:
         return self._float_attr(HW_TEMP_PARAM)
+
+    @property
+    def target_temperature(self) -> float | None:
+        return self.native_target_temperature
 
     # --- what the appliance is DOING right now -----------------------------------
 
@@ -694,7 +704,7 @@ class HonWaterHeater(HonBaseEntity, WaterHeaterEntity):
                 redact_id(self._appliance_id),
             )
             await async_send_program(
-                self.hass, client, appliance, code, extra_params
+                self.hass, client, appliance, code, extra_params=extra_params
             )
         except HomeAssistantError:
             raise

@@ -60,6 +60,9 @@ def _install_stubs() -> None:
 
 _install_stubs()
 
+from custom_components.addhon.client.engine.attributes import HonAttribute  # noqa: E402
+from custom_components.addhon.client.engine.cycle_log import CycleLog  # noqa: E402
+from custom_components.addhon.client.transport import mqtt as mqtt_module  # noqa: E402
 from custom_components.addhon.client.transport.mqtt import NativeMqttClient  # noqa: E402
 from custom_components.addhon.command_diagnostics import (  # noqa: E402
     observe_mqtt_update,
@@ -90,9 +93,13 @@ class FakeAppliance:
         # can assert the liveness time the handler records.
         self.realtime_seen = []
         self.disconnected_calls = 0
+        self.derived = 0
 
     def sync_params_to_command(self, name: str) -> None:
         self.synced.append(name)
+
+    def derive_attributes(self) -> None:
+        self.derived += 1
 
     def mark_realtime_seen(self, timestamp=None) -> None:
         # Positive-only, mirroring the engine: realtime traffic -> connected, and the
@@ -272,6 +279,8 @@ class CreatePathTest(unittest.TestCase):
         class FakeApi:
             auth = FakeAuth()
 
+            refresh_generation = 0
+
             async def load_aws_token(self):
                 return "SIGNED"
 
@@ -400,6 +409,8 @@ class CreatePathTest(unittest.TestCase):
                 self.result = result
                 self.error = error
 
+            refresh_generation = 0
+
             async def load_aws_token(self):
                 if self.error is not None:
                     raise self.error
@@ -470,6 +481,8 @@ class CreatePathTest(unittest.TestCase):
         class Api:
             def __init__(self) -> None:
                 self.started = asyncio.Event()
+
+            refresh_generation = 0
 
             async def load_aws_token(self):
                 self.started.set()
@@ -673,6 +686,8 @@ class CreatePathTest(unittest.TestCase):
         class FakeApi:
             auth = FakeAuth()
 
+            refresh_generation = 0
+
             async def load_aws_token(self):
                 return "SIGNED"
 
@@ -747,6 +762,48 @@ class PublishReceivedTest(unittest.TestCase):
         m, _ = self._client(app)
         m._on_message(_packet(topic, {"parameters": [{"parName": "temp", "parValue": "131"}]}))
         self.assertEqual(order, ["normalize", "sync:settings"])
+    def test_every_appliance_of_the_topic_takes_the_push(self) -> None:
+        # A multi-zone appliance: zone clones first, base last, all on the MAC's topics.
+        # The base is the device that used to wait for the poll.
+        topic = "haier/things/MAC/event/appliancestatus/update"
+        zone1, zone2, base = (FakeAppliance(topic) for _ in range(3))
+        other = FakeAppliance("haier/things/OTHER/event/appliancestatus/update")
+        hon = FakeHon([zone1, zone2, base, other])
+        m = NativeMqttClient(hon, "MID")
+        m._on_message(_packet(topic, {"parameters": [{"parName": "temp", "parValue": "5"}]}))
+        for app in (zone1, zone2, base):
+            self.assertEqual(app.attributes["parameters"]["temp"].updated,
+                             {"parName": "temp", "parValue": "5"})
+            self.assertEqual(app.synced, ["settings"])
+        self.assertIsNone(other.attributes["parameters"]["temp"].updated)
+        self.assertEqual(hon.notified, 1)
+
+    def test_one_failing_appliance_leaves_the_others_their_push(self) -> None:
+        topic = "haier/things/MAC/event/appliancestatus/update"
+        broken, base = FakeAppliance(topic), FakeAppliance(topic)
+
+        def boom(_value) -> None:
+            raise RuntimeError("engine update failed")
+
+        broken.attributes["parameters"]["temp"].update = boom
+        hon = FakeHon([broken, base])
+        m = NativeMqttClient(hon, "MID")
+        with self.assertLogs(self._LOGGER_NAME, level="WARNING"):
+            m._on_message(_packet(topic, {"parameters": [{"parName": "temp", "parValue": "5"}]}))
+        self.assertEqual(base.attributes["parameters"]["temp"].updated,
+                         {"parName": "temp", "parValue": "5"})
+        self.assertEqual(hon.notified, 1)
+
+    def test_appliancestatus_derives_before_notifying(self) -> None:
+        # programName is derived from prCode: the coordinator must be notified with the
+        # name of the pushed code, not the one the last poll derived.
+        topic = "haier/things/MAC/event/appliancestatus/update"
+        app = FakeAppliance(topic)
+        m, hon = self._client(app)
+        derived_at_notify = []
+        hon.notify = lambda: derived_at_notify.append(app.derived)
+        m._on_message(_packet(topic, {"parameters": [{"parName": "temp", "parValue": "5"}]}))
+        self.assertEqual(derived_at_notify, [1])
 
     _LOGGER_NAME = "custom_components.addhon.client.transport.mqtt"
 
@@ -1439,6 +1496,8 @@ class StartReconnectTest(unittest.TestCase):
         class FakeApi:
             auth = FakeAuth()
 
+            refresh_generation = 0
+
             async def load_aws_token(self):
                 return "SIGNED"
 
@@ -1520,6 +1579,155 @@ class WatchdogThresholdTest(unittest.TestCase):
         self.assertEqual(self._rebuilds_for([False, False, True, False, False]), 0)
 
 
+def _connect_failure(reason_code):
+    """A LifecycleConnectFailureData double: a CONNACK with `reason_code`, or none."""
+    connack = None if reason_code is None else types.SimpleNamespace(reason_code=reason_code)
+    return types.SimpleNamespace(connack_packet=connack, exception=None)
+
+
+class RefusedTokenTest(unittest.TestCase):
+    """A CONNACK that refuses the token: rebuild at once, after a forced refresh.
+
+    0x86 Bad User Name or Password and 0x87 Not authorized refuse the token the client
+    was signed with. awscrt's own auto-reconnect would present it again, so the watchdog
+    skips its grace, and the rebuild refreshes the refused generation through the
+    connection's single-flighted recovery before it signs the new client.
+    """
+
+    def test_only_the_credential_codes_count_as_refused(self) -> None:
+        import custom_components.addhon.client.transport.mqtt as mod
+
+        for code, refused in ((0x86, True), (0x87, True), (0x80, False),
+                              (0x88, False), (None, False), ("x", False)):
+            with self.subTest(code=code):
+                self.assertIs(refused, mod._refuses_credentials(_connect_failure(code)))
+        self.assertFalse(mod._refuses_credentials(types.SimpleNamespace()))
+
+    def test_a_refusal_records_the_generation_that_signed_the_client(self) -> None:
+        m = NativeMqttClient(FakeHon([]), "MID")
+        m._generation = 2
+        m._token_generation = 7
+        m._on_link_failed(_connect_failure(0x87), generation=2)
+        self.assertEqual(7, m._refused_generation)
+        self.assertFalse(m._connection)
+
+    def test_other_failures_and_stale_clients_record_nothing(self) -> None:
+        m = NativeMqttClient(FakeHon([]), "MID")
+        m._generation = 2
+        m._token_generation = 7
+        m._on_link_failed(_connect_failure(0x80), generation=2)
+        m._on_link_failed(_connect_failure(0x87), generation=1)  # an old client's
+        self.assertIsNone(m._refused_generation)
+
+    def test_the_watchdog_rebuilds_on_the_first_tick_after_a_refusal(self) -> None:
+        import custom_components.addhon.client.transport.mqtt as mod
+
+        m = NativeMqttClient(FakeHon([]), "MID")
+        starts = []
+        ticks = [False]
+
+        async def fake_start():
+            starts.append(m._refused_generation)
+            m._refused_generation = None
+
+        async def fake_sleep(_interval):
+            if not ticks:
+                raise asyncio.CancelledError
+            m._connection = ticks.pop(0)
+            m._refused_generation = 3
+
+        async def noop_sub():
+            return None
+
+        m._start = fake_start  # type: ignore[assignment]
+        m._subscribe_missing = noop_sub  # type: ignore[assignment]
+        real_sleep = mod.asyncio.sleep
+        mod.asyncio.sleep = fake_sleep
+        try:
+            loop = asyncio.new_event_loop()
+            try:
+                loop.run_until_complete(m._watchdog())
+            except asyncio.CancelledError:
+                pass
+            finally:
+                loop.close()
+        finally:
+            mod.asyncio.sleep = real_sleep
+        self.assertEqual([3], starts)  # one down tick, below the grace of 3, rebuilt
+
+    def _api(self, generation: int, *, rotates: bool):
+        class FakeAuth:
+            id_token = "IDT"
+
+        class FakeApi:
+            auth = FakeAuth()
+            refresh_generation = generation
+            refreshed: list = []
+
+            async def refresh_after_rejection(self, gen_at_send):
+                self.refreshed.append(gen_at_send)
+                if rotates:
+                    self.refresh_generation += 1
+
+            async def load_aws_token(self):
+                return "SIGNED"
+
+        return FakeApi()
+
+    def _start(self, api, refused):
+        import awsiot
+
+        built: list = []
+
+        class FakeClient:
+            def start(self) -> None:
+                pass
+
+            def stop(self) -> None:
+                pass
+
+        def fake_builder(**kwargs):
+            built.append(kwargs)
+            return FakeClient()
+
+        awsiot.mqtt5_client_builder.websockets_with_custom_authorizer = fake_builder
+        hon = FakeHon([])
+        hon.api = api
+        m = NativeMqttClient(hon, "MID")
+        m._refused_generation = refused
+
+        async def body():
+            await m._start()
+
+        return m, built, body
+
+    def test_the_rebuild_refreshes_the_refused_generation_first(self) -> None:
+        api = self._api(4, rotates=True)
+        m, built, body = self._start(api, refused=4)
+        _run(body())
+        self.assertEqual([4], api.refreshed)
+        self.assertIsNone(m._refused_generation)
+        self.assertEqual(5, m._token_generation)  # the client is signed with the new one
+        self.assertEqual(1, len(built))
+
+    def test_a_refresh_that_rotates_nothing_backs_off_and_keeps_the_refusal(self) -> None:
+        import custom_components.addhon.client.transport.mqtt as mod
+
+        api = self._api(4, rotates=False)
+        m, built, body = self._start(api, refused=4)
+        with self.assertRaises(mod.MqttStartupUnavailable):
+            _run(body())
+        self.assertEqual(4, m._refused_generation)
+        self.assertEqual([], built)  # nothing signed with the refused token
+
+    def test_a_rebuild_without_refusal_refreshes_nothing(self) -> None:
+        api = self._api(4, rotates=True)
+        m, built, body = self._start(api, refused=None)
+        _run(body())
+        self.assertEqual([], api.refreshed)
+        self.assertEqual(4, m._token_generation)
+
+
 class StaleLifecycleCallbackTest(unittest.TestCase):
     """Covers the generation guard: after a rebuild, a late lifecycle event from the
     previous (stopped) client must NOT flip self._connection on the new one (awscrt
@@ -1583,6 +1791,146 @@ class PublishReceivedRobustnessTest(unittest.TestCase):
         self.assertTrue(any("handler failed" in r.getMessage() for r in cm.records))
 
 
+class _LoggedAppliance(FakeAppliance):
+    """A washer with real shadow values and a cycle log (issue #138), whose push starts
+    a cycle: the read it asks for answers at once and settles."""
+
+    def __init__(self, topic: str, log=None) -> None:
+        super().__init__(topic)
+        self.attributes = {"parameters": {
+            "machMode": HonAttribute({"parNewVal": "1", "lastUpdate": "2026-10-26T08:00:00Z"}),
+            "stainType": HonAttribute({"parNewVal": "0", "lastUpdate": "2026-10-26T08:00:00Z"}),
+        }}
+        self.cycle_log = CycleLog() if log is None else log
+        self.mach_mode = 1
+        self.adopted: list[str] = []
+
+    def adopt_pushed_parameter(self, name, data):
+        held = HonAttribute(dict(data))
+        self.attributes["parameters"][name] = held
+        self.adopted.append(name)
+        return held
+
+    def cycle_edge(self, before):
+        return "start"
+
+    def note_cycle_read(self, record):
+        self.cycle_log.cycle_read(record)
+
+    def cycle_edge_settled(self, edge, before=None):
+        return True
+
+    async def update(self, force=False):
+        return True
+
+
+@patch.object(mqtt_module, "_CYCLE_READ_DELAY", 0)
+@patch.object(mqtt_module, "_CYCLE_READ_RETRY", 0)
+class CycleLogPushTest(unittest.TestCase):
+    """Every row of a push reaches the cycle log, before the read it asks for (#138)."""
+
+    _TOPIC = "haier/things/MAC/event/appliancestatus/update"
+
+    def setUp(self) -> None:
+        self.loop = asyncio.new_event_loop()
+        self.addCleanup(self.loop.close)
+
+    def _push(self, app, parameters, **payload):
+        hon = FakeHon([app])
+        client = NativeMqttClient(hon, "MID")
+        client._loop = self.loop  # what create() records
+        client._on_message(_packet(self._TOPIC, {"parameters": parameters, **payload}))
+        self.loop.run_until_complete(asyncio.sleep(0.05))  # the read it asked for
+        return hon
+
+    def test_a_push_reaches_the_cycle_log_before_the_cycle_read(self) -> None:
+        app = _LoggedAppliance(self._TOPIC)
+        # The start's echo inside the shield of our own write: refused, and kept.
+        app.attributes["parameters"]["stainType"].update("19", shield=True)
+        self._push(app, [
+            {"parName": "machMode", "parOldVal": "1", "parNewVal": "2"},
+            {"parName": "stainType", "parOldVal": "0", "parNewVal": "19"},
+            {"parName": "unknownKey", "parNewVal": "x"},
+        ], timestamp="2026-10-26T08:00:03.5Z", eventId="7")
+        shadow, read = app.cycle_log.snapshot()["events"]
+        self.assertEqual(("shadow", "cycle_read"), (shadow["kind"], read["kind"]))
+        self.assertLess(shadow["seq"], read["seq"])
+        self.assertEqual(("mqtt", "2026-10-26T08:00:03.5Z", "7"),
+                         (shadow["road"], shadow["cloud_at"], shadow["event_id"]))
+        self.assertEqual(
+            [{"key": "machMode", "before": "1", "after": "2"},
+             {"key": "stainType", "before": "19", "after": "19", "refused": True,
+              "cloud_from": "0"},
+             {"key": "unknownKey", "before": None, "after": "x", "new": True}],
+            shadow["rows"],
+        )
+        self.assertNotIn("unseeded", shadow)
+        self.assertEqual("settled", read["outcome"])
+
+    def test_a_key_the_shadow_lacks_is_created_from_the_push(self) -> None:
+        app = _LoggedAppliance(self._TOPIC)
+        self._push(app, [{"parName": "loosenStatus", "parOldVal": "0", "parNewVal": "1"}])
+        held = app.attributes["parameters"]["loosenStatus"]
+        self.assertIsInstance(held, HonAttribute)
+        self.assertEqual("1", str(held))
+        self.assertEqual(["loosenStatus"], app.adopted)
+
+    def test_an_appliance_that_cannot_adopt_lists_the_key_as_unseeded(self) -> None:
+        app = _LoggedAppliance(self._TOPIC)
+        app.adopt_pushed_parameter = None
+        self._push(app, [{"parName": "loosenStatus", "parNewVal": "1"}])
+        self.assertNotIn("loosenStatus", app.attributes["parameters"])
+        shadow = app.cycle_log.snapshot()["events"][0]
+        self.assertEqual(["loosenStatus"], shadow["unseeded"])
+
+    def test_a_raising_cycle_log_does_not_stop_the_push(self) -> None:
+        class _Broken:
+            def shadow(self, *args, **kwargs):
+                raise RuntimeError("broken log")
+
+            def cycle_read(self, record):  # the engine guards its own call
+                pass
+
+        app = _LoggedAppliance(self._TOPIC, log=_Broken())
+        hon = self._push(app, [{"parName": "machMode", "parNewVal": "2"}])
+        self.assertEqual("2", str(app.attributes["parameters"]["machMode"]))
+        self.assertEqual(["settings"], app.synced)
+        self.assertEqual(1, app.derived)
+        self.assertEqual(2, hon.notified)  # the push, then the read it asked for
+
+    def test_a_dirty_held_value_does_not_stop_the_push(self) -> None:
+        # A row the cloud sent with `parNewVal: null` (or a number) leaves a value whose
+        # str() raises: the log must not cost the update, the later rows or the rest.
+        app = _LoggedAppliance(self._TOPIC)
+        app.attributes["parameters"]["machMode"] = HonAttribute({"parNewVal": None})
+        hon = self._push(app, [
+            {"parName": "machMode", "parNewVal": "2"},
+            {"parName": "stainType", "parNewVal": "19"},
+        ])
+        self.assertEqual("2", str(app.attributes["parameters"]["machMode"]))
+        self.assertEqual("19", str(app.attributes["parameters"]["stainType"]))
+        self.assertEqual((["settings"], 1, 2), (app.synced, app.derived, hon.notified))
+        shadow = app.cycle_log.snapshot()["events"][0]
+        self.assertEqual(
+            [{"key": "machMode", "before": None, "after": "2"},
+             {"key": "stainType", "before": "0", "after": "19"}],
+            shadow["rows"],
+        )
+        # The dirty value arrives by a push too, and the next push still lands.
+        self._push(app, [{"parName": "stainType", "parNewVal": None}])
+        self._push(app, [{"parName": "stainType", "parNewVal": 7}])
+        self._push(app, [{"parName": "stainType", "parNewVal": "3"}])
+        self.assertEqual("3", str(app.attributes["parameters"]["stainType"]))
+
+    def test_an_appliance_without_a_cycle_log_is_pushed_as_before(self) -> None:
+        app = FakeAppliance(self._TOPIC)
+        self.assertFalse(hasattr(app, "cycle_log"))
+        hon = self._push(app, [{"parName": "temp", "parNewVal": "5"}])
+        self.assertEqual({"parName": "temp", "parNewVal": "5"},
+                         app.attributes["parameters"]["temp"].updated)
+        self.assertEqual(1, hon.notified)
+
+
 class StartGenerationWiringTest(unittest.TestCase):
     """Covers the _start <-> guard wiring: _start must bind the state-mutating lifecycle
     callbacks to the CURRENT generation via functools.partial, so awscrt (which calls
@@ -1614,6 +1962,8 @@ class StartGenerationWiringTest(unittest.TestCase):
 
         class FakeApi:
             auth = FakeAuth()
+
+            refresh_generation = 0
 
             async def load_aws_token(self):
                 return "SIGNED"
@@ -1672,6 +2022,8 @@ class StartGenerationWiringTest(unittest.TestCase):
 
         class FakeApi:
             auth = FakeAuth()
+
+            refresh_generation = 0
 
             async def load_aws_token(self):
                 return "SIGNED"
@@ -2319,6 +2671,8 @@ class SubscribedFlagLifecycleTest(unittest.TestCase):
         class FakeApi:
             auth = FakeAuth()
 
+            refresh_generation = 0
+
             async def load_aws_token(self):
                 return "SIGNED"
 
@@ -2356,6 +2710,8 @@ class SubscribedFlagLifecycleTest(unittest.TestCase):
 
         class FakeApi:
             auth = FakeAuth()
+
+            refresh_generation = 0
 
             async def load_aws_token(self):
                 return "SIGNED"

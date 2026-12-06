@@ -4,12 +4,12 @@
 """Constants for the Haier hOn Extended integration."""
 
 DOMAIN = "addhon"
+# The Repairs notice of a changed appliance list, one per entry: prefix + entry_id
+# (__init__._start_inventory_watch, repairs.py).
+INVENTORY_ISSUE_PREFIX = "inventory_changed_"
 
 # Supported platforms
-PLATFORMS = [
-    "climate", "water_heater", "sensor", "binary_sensor", "switch", "select",
-    "button", "number", "fan", "date", "time",
-]
+PLATFORMS = ["climate", "sensor", "binary_sensor", "switch", "select", "button", "number", "fan", "water_heater", "date", "time", "event"]
 
 # Update interval in seconds
 # NOTE: the initial setup + first fetch takes ~22s on a slow cloud.
@@ -22,6 +22,7 @@ APPLIANCE_WM = "WM"       # Washing Machine
 APPLIANCE_TD = "TD"       # Tumble Dryer
 APPLIANCE_WD = "WD"       # Washer-dryer
 APPLIANCE_AP = "AP"       # Air purifier
+APPLIANCE_LC = "LC"       # Laundry Centre: a washer (WM) and a dryer (TD) under one MAC (#124)
 
 # --- Tier 2: read-only types --------------------------------------------------
 # Additional types exposed as read-only sensors. The parameters come from the
@@ -89,6 +90,12 @@ AP_LAST_MODE_STORE = "ap_last_modes"
 # clears them on a successful send (see program_options.py / button.py). Discussion #35.
 PROGRAM_PENDING_OPTIONS = "pending_options"
 
+# Which link of `HonProgramOptionEntity._current_raw` gave each option entity's value on
+# its last read (issue #138), for the diagnostics dump alone. Shape:
+# {appliance_id: {param: source}}; sources are pending, prescribed, cycle, shadow,
+# command, none.
+PROGRAM_OPTION_SOURCES = "program_option_sources"
+
 # --- Program-option label maps (discussion #35) -------------------------------
 # Labels ONLY (machine keys for the select state translations); the legal VALUE set is
 # ALWAYS read from the device's startProgram schema, never hardcoded (a model exposes
@@ -125,6 +132,45 @@ DIVERTER_LEVEL_LABELS = {"0": "off", "1": "upper", "2": "lower", "6": "both"}
 # Unselectable dryLevel sentinels (hasDryLevelValue returns false for ''/'0'/'11'):
 # dropped from the select options so they never appear as a choice.
 DRY_LEVEL_SENTINELS = ("", "0", "11")
+# A washer-dryer keeps "0" as a choice (issue #150): it is how a W+D programme starts
+# wash-only. The app reaches it from its W tab or with the drying drawer off, and both
+# send `dryLevel '0'` with `dryTime '0'` (apk2 decomp.txt:1363091-1363107; old screen
+# @4277166). It is offered only where the programme's own schema lists 0.
+DRY_LEVEL_SENTINELS_WD = ("", "11")
+DRY_LEVEL_LABELS_WD = {"0": "no_dry", **DRY_LEVEL_LABELS_WM}
+# Drying time of a tumble dryer, in minutes (issue #142). A CHG dryer's `dryTime` is an
+# index the app labels from a fixed table, `dryTimeOptions` TD (apk2 decomp.txt:996651-996752).
+DRY_TIME_LABELS_TD = {
+    "1": "30",
+    "2": "45",
+    "3": "59",
+    "4": "70",
+    "5": "80",
+    "6": "90",
+    "7": "100",
+    "8": "110",
+    "9": "120",
+    "10": "130",
+    "11": "140",
+    "12": "150",
+    "13": "160",
+    "14": "170",
+    "15": "180",
+    "16": "190",
+    "17": "200",
+    "18": "210",
+    "19": "220",
+}
+# A Haier HQD dryer's timer is `dryTimeMM` itself, in minutes: the values its programmes
+# offer in hon-test-data (td_1005/1009/1014/1015), and the CHG minutes above, so both
+# selects share one set of state labels. A value outside it shows as the raw number.
+DRY_TIME_MINUTE_LABELS = {
+    minutes: minutes
+    for minutes in sorted(
+        {*DRY_TIME_LABELS_TD.values(), "10", "15", "20", "25", "35", "40", "50", "55", "60", "75", "95", "105", "135"},
+        key=int,
+    )
+}
 
 # Service to change at runtime the log level of the realtime MQTT channel. By
 # default the reconnection-attempt noise is silenced (see logging_utils); this
@@ -162,6 +208,10 @@ ATTR_SETTLE = "settle"
 # applies over MQTT and the cloud shadow follows; too short and a working operation reads
 # as a miss.
 PROBE_SETTLE_DEFAULT = 12
+
+# Entity service of the heat-pump water heater (block 5): writes its eco windows the
+# way the app does. Registered by the water_heater platform, experimental only.
+SERVICE_SET_ECO_SCHEDULE = "set_eco_schedule"
 
 # Identifier suffix of the synthetic per-account "diagnostics" device, whose
 # DeviceInfo `base_entity.account_device_info` builds as
@@ -213,6 +263,10 @@ HW_COLD_INLET_MAX = 35.0
 # Temporary config-flow field. It enables one bounded sign-in trace and is stripped
 # before credentials are validated or persisted.
 CONF_AUTH_DIAGNOSTICS = "auth_diagnostics"
+# Entry data: which sign-in the entry uses ("salesforce" when absent, or "ciam";
+# client/transport/values.py). New entries and reauths write "ciam" (decision of
+# 2026-12-01); entries without the key stay on Salesforce.
+CONF_AUTH_BACKEND = "auth_backend"
 
 # --- Air conditioner attributes -----------------------------------------------
 # Confirmed from the diagnostics of the AS35PBPHRA-PRE device
@@ -254,6 +308,7 @@ AC_SWING_MODE_OFF    = "off"
 AC_ATTR_ON_OFF       = "settings.onOffStatus"
 AC_ATTR_COMPRESSOR_FREQ = "compressorFrequency"
 AC_ATTR_TOTAL_ENERGY = "totalElectricityUsed"
+AC_ATTR_POWER = "acInput"                 # Power drawn right now (W), #147
 # Air quality (direct attributes, confirmed on Roberto's AC)
 AC_ATTR_PM25        = "pm2p5ValueIndoor"   # Indoor PM2.5 (µg/m³)
 AC_ATTR_CO2         = "co2ValueIndoor"     # Indoor CO2 (ppm)
@@ -397,6 +452,7 @@ WM_ATTR_DIRT_LEVEL       = "dirtyLevel"          # selected soil level (1..3)
 WM_ATTR_DRY_LEVEL        = "dryLevel"            # dryness level (WD/TD)
 WM_ATTR_LOADING          = "loadingPercentage"  # drum load %
 WM_ATTR_DELAY            = "delayTime"           # configured start delay (minutes)
+WM_ATTR_DELAY_STATUS     = "delayStatus"         # > 0 while a delayed start waits (#131)
 # Binary sensor (0/1). Door/door-lock already defined above: WM_ATTR_DOOR_OPEN
 # (doorStatus, door open) and WM_ATTR_DOOR (doorLockStatus, door locked).
 WM_ATTR_CHILD_LOCK       = "lockStatus"          # control lock (child safety)
@@ -472,6 +528,53 @@ TUMBLE_DRYER_PHASE_MAP = {
     "18": "rotation",
     "19": "drying",
     "20": "drying",
+}
+# The Laundry Centre (#124) reads a pair of phase tables of its own: the app's
+# `prPhaseToLCWMPhase` (apk2 decomp.txt:1003605-1003687) for the washer and
+# `prPhaseToLCTDPhase` (@1003688-1003719) for the dryer. Both map onto the phase
+# names the existing tables already use; a number the app does not list is absent
+# here too, so the sensor reads unknown rather than inventing a phase. The app calls
+# the dryer's 3 `HEAT_STROKE`; it is "heating" here, the nearest name we have.
+LC_WASHING_PHASE_MAP = {
+    "0": "ready",
+    "1": "weighing",
+    "2": "weighing",
+    "3": "washing",
+    "4": "heating",
+    "5": "washing",
+    "6": "washing",
+    "7": "spinning",
+    "8": "rinsing",
+    "9": "rinsing",
+    "10": "spinning",
+    "11": "spinning",
+    "12": "drying",
+    "13": "drying",
+    "14": "ready",
+    "15": "scheduled",
+    "16": "tumbling",
+    "17": "drying",
+    "18": "ready",
+    "19": "ready",
+    "20": "steam",
+    "21": "washing",
+    "22": "washing",
+    "23": "washing",
+    "24": "washing",
+    "25": "drying",
+    "26": "washing",
+}
+LC_TUMBLE_DRYER_PHASE_MAP = {
+    "0": "ready",
+    "2": "cooling",
+    "3": "heating",
+    "4": "drying",
+    "5": "cooling",
+    "7": "cooling",
+    "8": "drying",
+    "9": "drying",
+    "10": "drying",
+    "11": "drying",
 }
 
 # --- value->machine-key maps for the Tier 2 types (read-only) -----------------

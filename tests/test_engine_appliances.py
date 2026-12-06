@@ -359,6 +359,48 @@ class AmbiguousProgramCodeTest(unittest.TestCase):
         program = app.settings["startProgram.program"]
         self.assertEqual({115: "hqd_cottons", 124: "hqd_smart"}, program.ids)
 
+    @staticmethod
+    def _with_family(category, family):
+        category = json.loads(json.dumps(category))
+        category["ancillaryParameters"] = {
+            "programFamily": {
+                "typology": "enum", "category": "cluster", "mandatory": 1,
+                "defaultValue": f"[{family}]", "enumValues": [family],
+            }
+        }
+        return category
+
+    def _two_base_programmes(self, *order):
+        # A tumble-dryer's prCode 75 (apk2/analysis/issue112-wm/9-td-programma-in-corso.md):
+        # the dial programme `hqd_duvet` and the hidden `hqd_feather`, plus a download.
+        categories = {
+            "PROGRAMS.TD.HQD_DUVET": self._with_family(_prog("75"), "dashboard_auto"),
+            "PROGRAMS.TD.HQD_FEATHER": self._with_family(_prog("75"), "hidden"),
+            "PROGRAMS.TD.IOT_DRY_DOWN_JACKET": self._with_family(_prog("75"), "download"),
+        }
+        commands = dict(_WM_COMMANDS)
+        commands["startProgram"] = {key: categories[key] for key in order}
+        return self._build("75", commands=commands).settings["startProgram.program"]
+
+    def test_the_dashboard_base_programme_names_a_shared_code(self) -> None:
+        for order in (
+            ("PROGRAMS.TD.HQD_DUVET", "PROGRAMS.TD.HQD_FEATHER", "PROGRAMS.TD.IOT_DRY_DOWN_JACKET"),
+            ("PROGRAMS.TD.HQD_FEATHER", "PROGRAMS.TD.IOT_DRY_DOWN_JACKET", "PROGRAMS.TD.HQD_DUVET"),
+        ):
+            with self.subTest(order=order):
+                self.assertEqual({75: "hqd_duvet"}, self._two_base_programmes(*order).ids)
+
+    def test_without_a_dashboard_base_programme_the_last_one_still_wins(self) -> None:
+        commands = dict(_WM_COMMANDS)
+        commands["startProgram"] = {
+            "PROGRAMS.TD.HQD_DUVET": self._with_family(_prog("75"), "hidden"),
+            "PROGRAMS.TD.HQD_FEATHER": self._with_family(_prog("75"), "hidden"),
+            "PROGRAMS.TD.IOT_DRY_DOWN_JACKET": self._with_family(_prog("75"), "dashboard"),
+        }
+        program = self._build("75", commands=commands).settings["startProgram.program"]
+        # A download on the dashboard does not change it: `ids` names base programmes only.
+        self.assertEqual({75: "hqd_feather"}, program.ids)
+
     def test_a_running_downloaded_program_is_named_precisely(self) -> None:
         # THE fix. The appliance reports code 115 and the last started program was the
         # downloaded "Perfect White"; `ids` alone would answer "hqd_cottons", the base
@@ -400,6 +442,37 @@ class AmbiguousProgramCodeTest(unittest.TestCase):
 
     def test_a_code_no_category_declares_is_still_no_program(self) -> None:
         self.assertEqual("No Program", self._build("999").attributes["programName"])
+
+    @staticmethod
+    def _push_prcode(app, prcode):
+        # What the MQTT transport does with an appliancestatus push, then the call it
+        # makes once the parameters are applied.
+        app.attributes["parameters"]["prCode"].update(
+            {"parName": "prCode", "parNewVal": prcode}
+        )
+        app.derive_attributes()
+        return app.attributes["programName"]
+
+    def test_a_pushed_unshared_code_names_its_programme_without_a_poll(self) -> None:
+        # A cycle chosen on the panel: the last start was Perfect White on 115, the
+        # push reports 124, which only HQD_SMART declares.
+        app = self._build("115", _history("PROGRAMS.WM_WD.IOT_WASH_PERFECT_WHITE"))
+        self.assertEqual("iot_wash_perfect_white", app.attributes["programName"])
+        self.assertEqual("hqd_smart", self._push_prcode(app, "124"))
+
+    def test_a_pushed_shared_code_is_resolved_as_a_poll_resolves_it(self) -> None:
+        # The resolution itself is unchanged: on a shared code the push names what a
+        # poll would name, the base programme here.
+        app = self._build("124", _history("PROGRAMS.WM_WD.HQD_SMART"))
+        self.assertEqual("hqd_cottons", self._push_prcode(app, "115"))
+
+    def test_without_the_derivation_a_pushed_code_keeps_the_old_name(self) -> None:
+        # Pins the cause: the parameter alone does not move the name.
+        app = self._build("115", _history("PROGRAMS.WM_WD.IOT_WASH_PERFECT_WHITE"))
+        app.attributes["parameters"]["prCode"].update(
+            {"parName": "prCode", "parNewVal": "124"}
+        )
+        self.assertEqual("iot_wash_perfect_white", app.attributes["programName"])
 
 
 # --- prPosition tie-break (dead code kept on purpose, see program.py) ---

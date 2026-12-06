@@ -24,11 +24,18 @@ from .client.catalog_repository import (
 # Aliased: `_run_on_hon_loop` binds a LOCAL named `phase` for the attribution it
 # samples, and shadowing the scope factory there would be a trap for the next edit.
 from .client.phase import phase as phase_scope
+from .client.inventory import inventory_signature
+from .client.transport.values import AUTH_BACKEND_SALESFORCE
 from .command_dispatch import CommandDispatcher, CommandPatch
 from .debug_utils import debug_key_sample, redact_email, redact_id, redact_mac
 from .error_codes import (
     CLIENT_SHUTDOWN,
+    CONNECTION_REFUSED,
+    DNS_FAILURE,
     MFA_REQUIRED,
+    NETWORK_TIMEOUT,
+    RATE_LIMITED,
+    SERVER_ERROR,
     HonCodedError,
     HonErrorCode,
     classify,
@@ -46,6 +53,10 @@ _LOGGER = logging.getLogger(__name__)
 
 # The hOn client is entirely native (client/): the session comes from
 # client.factory.create_session. The BABYCARE fix is native in the enum class.
+
+# The first poll takes a context the setup read less than this many seconds ago as its
+# own instead of reading it again (owner's decision of 2026-12-01, B7-6).
+FIRST_POLL_CONTEXT_REUSE = 60  # seconds
 
 _SERIAL_ATTRS = ("serial_number", "serialNumber", "mac_address", "macAddress", "code")
 _CONSUMPTION_ATTRS = (
@@ -136,6 +147,11 @@ def _get_serial(appliance) -> str:
     return ""
 
 
+def _redacted_macs(macs: frozenset[str]) -> str:
+    """The MACs of `macs`, each hidden by `redact_mac`, for one log line."""
+    return ", ".join(redact_mac(mac) for mac in sorted(macs))
+
+
 def _get_mac(appliance) -> str:
     """MAC address of the appliance, the identifier used in the device_registry."""
     for attr in ("mac_address", "macAddress", "mac"):
@@ -169,15 +185,32 @@ def _get_type(appliance) -> str:
     return "UNKNOWN"
 
 
+def _context_fresh(appliance) -> bool:
+    """Whether `update()` will skip the context, read under 5 s ago (B7-2). An object
+    without the engine's clock is never fresh: it is read as before."""
+    fresh = getattr(appliance, "context_read_within", None)
+    return bool(fresh()) if callable(fresh) else False
+
+
+def _statistics_due(appliance) -> bool:
+    """Whether the statistics are due (`HonAppliance.statistics_due`, B7-1). An
+    object without the engine's turn reads them at every poll, as before."""
+    due = getattr(appliance, "statistics_due", None)
+    return bool(due()) if callable(due) else True
+
+
 def _get_attributes(appliance) -> dict:
     """Extract the attributes from the device, looking in statistics, attributes and settings."""
     attributes = {}
 
-    # The consumption counters (totalElectricityUsed, totalWaterUsed,
-    # totalWashCycle, currentElectricityUsed, currentWaterUsed, ...) live in the
-    # the `statistics` container, populated by load_statistics() but so far NEVER
-    # exposed to the sensors. We merge it first, so real-time attributes and
-    # settings win in case of conflicting keys.
+    # The `statistics` container is what load_statistics() read last: the statistics
+    # (`programsCounter`, `loadingPercentage`, ...) with the `/maintenance-cycle`
+    # cleaning maps merged over them, at most every 10 minutes and after a cycle's
+    # end (B7-1), so up to 10 minutes old. The consumption counters
+    # (totalElectricityUsed, totalWaterUsed, totalWashCycle, currentElectricityUsed,
+    # currentWaterUsed, ...) are shadow parameters, read below with the context and
+    # pushed by MQTT. Merged first, so the shadow and the settings win on a key both
+    # carry.
     stats = getattr(appliance, "statistics", None)
     if isinstance(stats, dict):
         attributes.update(stats)
@@ -235,6 +268,28 @@ def _is_auth_error(err: BaseException) -> bool:
         "auth",
         "credential",
     ))
+
+
+# The failures the first poll tolerates for an appliance the setup has already read
+# (owner's decision of 2026-11-27, G-robustezza.md A1): the network, a rate limit and
+# a server fault. An unreadable answer is not among them. Sign-in failures go to the reauth before this, and anything else
+# (a code bug, a schema the engine cannot read) still fails the entry so HA retries.
+_FIRST_POLL_TRANSIENT_CODES = frozenset(
+    {NETWORK_TIMEOUT, DNS_FAILURE, CONNECTION_REFUSED, RATE_LIMITED, SERVER_ERROR}
+)
+
+
+def _first_poll_tolerates(appliance: Any, err: BaseException) -> bool:
+    """Whether a first-poll failure keeps the appliance with its setup data.
+
+    The setup data is the shadow the setup read (`attributes["parameters"]`): without
+    it there is no state to show, and the entry still fails.
+    """
+    raw = getattr(appliance, "attributes", None)
+    shadow = raw.get("parameters") if isinstance(raw, dict) else None
+    if not shadow:
+        return False
+    return _is_retryable_server_error(err) or classify(err) in _FIRST_POLL_TRANSIENT_CODES
 
 
 def _is_retryable_server_error(err: BaseException) -> bool:
@@ -334,9 +389,12 @@ class HonClient:
         *,
         command_catalog_cache: Any = None,
         language: Any = "en",
+        auth_backend: str = AUTH_BACKEND_SALESFORCE,
     ) -> None:
         self._email = email
         self._password = password
+        # The entry's sign-in (client/transport/values.py): Salesforce unless it names CIAM.
+        self._auth_backend = auth_backend
         # Persisted OAuth refresh token: lets runtime setup refresh instead of doing a
         # full login, which is what skips the 2FA prompt on every restart (an account
         # with email-OTP would otherwise re-challenge each time). "" = full login.
@@ -390,6 +448,18 @@ class HonClient:
         # entities until a reload. Steady-state polls are resilient (skip the failed
         # appliance, keep the others).
         self._first_poll_done = False
+        # MACs the confirmed account list no longer holds (C2-3, `retire_appliances`):
+        # not polled, not published, until the list holds them again or a reload.
+        self._retired_macs: frozenset[str] = frozenset()
+        # The appliances whose command reload failed on the first poll (by identity):
+        # the first-poll tolerance never keeps one of them, it would ship without its
+        # command entities until a reload.
+        self._commands_not_rehydrated: list[Any] = []
+        # The appliances whose command reload RETURNED on the first poll (loaded, or
+        # degraded on CommandCatalogUnavailable), by identity. Kept apart from the
+        # failures above: an appliance the round never reached (an earlier one hit a
+        # rate limit) has no failure mark and no commands either.
+        self._commands_rehydrated: list[Any] = []
         # Realtime notify callback, kept on the CLIENT (not the session): the
         # session is rebuilt on every setup/re-auth with its own _notify_function
         # reset to None, so storing it here lets setup_sync re-apply it and the
@@ -408,6 +478,29 @@ class HonClient:
         )
         self._hon_thread.start()
         _LOGGER.debug("Dedicated hOn loop started on thread '%s'", self._hon_thread.name)
+
+    @property
+    def inventory_signature(self) -> dict | None:
+        """The inventory the setup was built from (client/inventory.py).
+
+        None before the setup read the list; {} for an account with no appliances.
+        """
+        return getattr(self._hon_instance, "inventory_signature", None)
+
+    def read_inventory_signature(self) -> dict | None:
+        """Read the account's appliance list again and reduce it to its signature.
+
+        Blocking: run it in an executor. None when there is no session to read with.
+        One request (the appliance list), on the hOn loop like every other call.
+        """
+        hon = self._hon_instance
+        if hon is None:
+            return None
+
+        async def _read() -> dict:
+            return inventory_signature(await hon.api.load_appliances())
+
+        return self._run_on_hon_loop(_read(), budget.APPLIANCE_LIST)
 
     def _run_on_hon_loop(self, coro, timeout: float | None = None) -> Any:
         """Run a coroutine on the dedicated loop and wait for the result.
@@ -696,6 +789,7 @@ class HonClient:
                     refresh_token=self._refresh_token,
                     auth_trace=self._auth_trace,
                     catalog_repository=self._command_catalog_repository,
+                    auth_backend=self._auth_backend,
                 )
                 _LOGGER.debug("Hon instance created")
 
@@ -759,6 +853,10 @@ class HonClient:
                     self.last_error_phase or "setup",
                     classify_failure_reason(err),
                 )
+                # A token renewed before the failure is the one the next attempt must
+                # start from (a rotation consumed the old one): kept as the seed,
+                # which outlives the close below (C1-1, `refresh_token_seed`).
+                self._refresh_token = self.refresh_token or self._refresh_token
                 # BEFORE _close_sync, which nulls _hon_instance and with it the only
                 # reader of the census (`last_appliance_fetch`). This is the whole
                 # reason the failure record can say "the POST never reached a body":
@@ -794,6 +892,12 @@ class HonClient:
         """The current OAuth refresh token after a successful login (for persistence)."""
         hon = self._hon_instance
         return getattr(hon, "refresh_token", "") if hon is not None else ""
+
+    @property
+    def refresh_token_seed(self) -> str:
+        """The refresh token the next session starts from: the live one, else the last
+        one a session held, which a failed setup keeps after closing (C1-1)."""
+        return self.refresh_token or self._refresh_token or ""
 
     def submit_mfa_code_sync(self, context: Any, code: str) -> None:
         """Resume a paused 2FA login with the user's OTP, on the dedicated loop.
@@ -851,6 +955,38 @@ class HonClient:
         To be called in executor, not on HA's event loop.
         """
         return self._run_on_hon_loop(coro, budget.COMMAND)
+
+    def refresh_command_history_sync(self, appliance) -> None:
+        """Re-read one appliance's `/history` on the dedicated loop (diagnostics only).
+
+        To be called in executor. `HonAppliance.refresh_command_history` never raises
+        and records its own outcome; a watchdog expiry here leaves it at "pending".
+        """
+        return self._run_on_hon_loop(appliance.refresh_command_history(), budget.COMMAND)
+
+    def probe_wine_cellar_sync(self) -> dict | None:
+        """Read the Virtual Wine Cellar inventory on the dedicated loop (diagnostics).
+
+        To be called in executor, and only by a diagnostics download (issue #149).
+        None when there is no live session; the session says itself when there is
+        no cellar to read.
+        """
+        probe = getattr(self._hon_instance, "probe_wine_cellar", None)
+        if not callable(probe):
+            return None
+        return self._run_on_hon_loop(probe(), budget.CELLAR_PROBE)
+
+    def troubleshooting_sync(self, params: dict[str, str]) -> dict | None:
+        """The cloud's help text for one appliance error, on the dedicated loop.
+
+        To be called in executor. None when there is no live session; otherwise the
+        response payload (see `HonApi.load_troubleshooting`). Errors propagate.
+        """
+        api = getattr(self._hon_instance, "_api", None)
+        load = getattr(api, "load_troubleshooting", None)
+        if not callable(load):
+            return None
+        return self._run_on_hon_loop(load(params), budget.TROUBLESHOOTING)
 
     def dispatch_patch_sync(self, appliance, patch: CommandPatch) -> bool:
         return self._run_on_hon_loop(
@@ -931,6 +1067,15 @@ class HonClient:
         return getattr(self._hon_instance, "setup_drops", None)
 
     @property
+    def setup_unconnected(self) -> list[dict] | None:
+        """The empty-MAC entries the live setup recognised as unconnected (#149).
+
+        Records the session already reduced to named fields and key names; the
+        diagnostics reader validates every one of them again on the way out.
+        """
+        return getattr(self._hon_instance, "setup_unconnected", None)
+
+    @property
     def degraded_census(self) -> dict[str, int] | None:
         """ADDHON label -> count for the appliances the live setup KEPT broken.
 
@@ -982,6 +1127,24 @@ class HonClient:
         asker = getattr(self._api, "needs_rehydration", None)
         return bool(callable(asker) and asker(appliance))
 
+    def _rehydration_failed(self, appliance) -> bool:
+        """Did this appliance's command reload fail on the first poll (see _do_update)?"""
+        return any(pending is appliance for pending in self._commands_not_rehydrated)
+
+    def _commands_unresolved(self, appliance) -> bool:
+        """Is this appliance still without the commands its setup could not load?
+
+        A failed reload and a reload never tried (the round stopped on an earlier
+        appliance's rate limit before reaching it) both leave it so; only a reload
+        that returned, or the explicit CommandCatalogUnavailable degradation,
+        resolves it.
+        """
+        if not self._needs_rehydration(appliance):
+            return False
+        return self._rehydration_failed(appliance) or not any(
+            done is appliance for done in self._commands_rehydrated
+        )
+
     def _update_appliance_sync(self, appliance) -> None:
         """Update an appliance on the dedicated loop (synchronous, called in executor)."""
 
@@ -1017,6 +1180,11 @@ class HonClient:
                     # ADDHON-400 the failure actually is. Converted here it is attributed
                     # (issue #76), and the budget stops an unbounded retry of the very
                     # request that already failed once from spending the whole cap.
+                    # Marked until the reload below returns: a failure leaves the mark
+                    # for the strict first-poll branch, a later attempt that loads the
+                    # commands clears it.
+                    if not self._rehydration_failed(appliance):
+                        self._commands_not_rehydrated.append(appliance)
                     with phase_scope(
                         "load_appliance",
                         # Same attribute `_needs_rehydration` asked above: both names
@@ -1042,17 +1210,43 @@ class HonClient:
                                     "after the rehydration attempt; keeping it without "
                                     "command entities instead of failing the entry"
                                 )
+                    self._commands_not_rehydrated = [
+                        pending
+                        for pending in self._commands_not_rehydrated
+                        if pending is not appliance
+                    ]
+                    if not any(done is appliance for done in self._commands_rehydrated):
+                        self._commands_rehydrated.append(appliance)
                     _debug_appliance_consumption("after rehydrating commands", appliance)
 
             # Attempt 1: standard update()
             if hasattr(appliance, "update") and callable(appliance.update):
                 try:
-                    await appliance.update()
+                    reuse = getattr(appliance, "reuse_context", None)
+                    if (
+                        not self._first_poll_done
+                        and callable(reuse)
+                        and reuse(FIRST_POLL_CONTEXT_REUSE)
+                    ):
+                        # B7-6: the setup read this context moments ago; it stands for
+                        # the first poll's, whose statistics are still read.
+                        context_skipped = False
+                    else:
+                        # B7-2: a context read under 5 s ago (a command's refresh, a
+                        # cycle read) is not read again by update(), and neither are
+                        # the statistics behind it.
+                        context_skipped = _context_fresh(appliance)
+                        await appliance.update()
                     attrs_after_update = _get_attributes(appliance)
                     _debug_appliance_consumption("after update()", appliance, attrs_after_update)
                     if attrs_after_update:
                         stats_method = getattr(appliance, "load_statistics", None)
-                        if callable(stats_method):
+                        # B7-1: at most every 10 minutes, and after a cycle's end.
+                        if (
+                            callable(stats_method)
+                            and not context_skipped
+                            and _statistics_due(appliance)
+                        ):
                             try:
                                 await stats_method()
                                 attrs_after_update = _get_attributes(appliance)
@@ -1073,7 +1267,7 @@ class HonClient:
                                 )
                         _LOGGER.debug(
                             "Consumption debug: update() produced %d attributes for '%s' "
-                            "(type=%s); statistics reloaded if available; "
+                            "(type=%s); statistics reloaded when due; "
                             "load_attributes/load_commands fallback not run in this cycle.",
                             len(attrs_after_update),
                             redact_id(_get_name(appliance)),
@@ -1091,6 +1285,9 @@ class HonClient:
             loaded = False
             for method_name in ("load_attributes", "load_commands", "load_statistics"):
                 method = getattr(appliance, method_name, None)
+                if method_name == "load_statistics" and not _statistics_due(appliance):
+                    # Same turn as the primary path (B7-1).
+                    continue
                 if method and callable(method):
                     try:
                         await method()
@@ -1183,6 +1380,40 @@ class HonClient:
             "settings": dict(appliance.settings) if hasattr(appliance, "settings") else {},
         }
 
+    def retire_appliances(self, macs: Any) -> None:
+        """Stop polling the appliances the account no longer holds (owner's decision
+        of 2026-12-01, C2-3).
+
+        `macs` is every MAC of the setup's list missing from the account list read
+        twice in a row (`InventoryWatch.removed`); an empty set when the list is back
+        to the setup's. Such an appliance cost its requests at every poll and a
+        "Partial update" WARNING with them; it is left out of the poll and of every
+        snapshot, so its entities go unavailable. Logged once per change. A reload
+        builds the entry again from the account's list.
+        """
+        retired = frozenset(mac for mac in macs or () if isinstance(mac, str) and mac)
+        if retired == self._retired_macs:
+            return
+        gone, back = retired - self._retired_macs, self._retired_macs - retired
+        self._retired_macs = retired
+        if gone:
+            _LOGGER.warning(
+                "%d appliance(s) no longer in the hOn account (%s): not polled any more, "
+                "their entities are unavailable until the appliance is back in the "
+                "account or the integration is reloaded",
+                len(gone),
+                _redacted_macs(gone),
+            )
+        if back:
+            _LOGGER.info(
+                "%d appliance(s) back in the hOn account (%s): polled again",
+                len(back),
+                _redacted_macs(back),
+            )
+
+    def _retired(self, appliance: Any) -> bool:
+        return bool(self._retired_macs) and _get_mac(appliance) in self._retired_macs
+
     def build_realtime_snapshot(self) -> dict[str, Any]:
         """Coordinator snapshot from the appliances already mutated in-memory by the
         MQTT push (NO HTTP poll). Built on the awscrt thread by the notify callback;
@@ -1191,11 +1422,52 @@ class HonClient:
         appliances = getattr(hon, "appliances", None) or [] if hon is not None else []
         data: dict[str, Any] = {}
         for appliance in appliances:
+            if self._retired(appliance):
+                continue
             try:
                 data[self._appliance_id(appliance)] = self._build_appliance_entry(appliance)
             except Exception as err:  # pragma: no cover - defensive
                 _LOGGER.debug("Realtime snapshot: skipping an appliance: %s", err)
         return data
+
+    def refresh_after_command_sync(self, appliance_id: str) -> dict[str, Any] | None:
+        """Read again the context of the appliance a command went to, and nothing else
+        (owner's decision of 2026-12-01, B7-3), then return the coordinator snapshot
+        built as a push builds it. Blocking: run it in an executor.
+
+        It used to be a whole poll: three requests for every appliance of the account.
+        The zone clones of a multi-zone appliance (same MAC, client/session.py) share
+        the device the command changed, each with its own shadow, so each is read, as
+        a push reaches each of them (transport/mqtt.py). None when the appliance is
+        not in this session; a failed read raises: the caller then falls back to the
+        whole refresh, which owns the retries, the re-authentication and the error
+        Home Assistant stores.
+        """
+        hon = self._hon_instance
+        appliances = [
+            item
+            for item in (getattr(hon, "appliances", None) or [] if hon is not None else [])
+            if not self._retired(item)
+        ]
+        target = next(
+            (item for item in appliances if self._appliance_id(item) == appliance_id), None
+        )
+        if target is None:
+            return None
+        mac = _get_mac(target)
+        group = [
+            item for item in appliances if item is target or (mac and _get_mac(item) == mac)
+        ]
+
+        async def _read(appliance: Any) -> None:
+            async with budget.budgeted(budget.CYCLE_READ):
+                # Forced: a context read in the 5 s before is a read from BEFORE the
+                # command, and publishing it would show the state the command changed.
+                await appliance.update(force=True)
+
+        for appliance in group:
+            self._run_on_hon_loop(_read(appliance), budget.COMMAND_REFRESH)
+        return self.build_realtime_snapshot()
 
     def subscribe_updates(self, notify_function: Any) -> None:
         """Register (or clear with None) the realtime notify callback.
@@ -1257,6 +1529,20 @@ class HonClient:
                     "custom_components.addhon.client.transport.api logger."
                 )
 
+            if self._retired_macs:
+                # C2-3: no request for an appliance the account no longer holds.
+                kept = [item for item in appliances if not self._retired(item)]
+                if len(kept) != len(appliances):
+                    _LOGGER.debug(
+                        "Discovery: %d appliance(s) no longer in the account, not polled",
+                        len(appliances) - len(kept),
+                    )
+                appliances = kept
+
+            # The first rate limit of the round stops it: no retry on that appliance, no
+            # request for the ones after it (owner's decision of 2026-11-27). Three
+            # attempts per appliance kept hitting a cloud that had just said "too many".
+            round_rate_limited: BaseException | None = None
             for idx, appliance in enumerate(appliances, 1):
                 try:
                     _LOGGER.debug(
@@ -1267,8 +1553,8 @@ class HonClient:
                         redact_mac(_get_mac(appliance)) or "<no-mac>",
                         redact_id(_get_name(appliance)),
                     )
-                    last_err = None
-                    for attempt in range(3):
+                    last_err = round_rate_limited
+                    for attempt in range(0 if round_rate_limited is not None else 3):
                         try:
                             await asyncio.get_running_loop().run_in_executor(
                                 None, self._update_appliance_sync, appliance
@@ -1277,6 +1563,9 @@ class HonClient:
                             break
                         except Exception as err:
                             last_err = err
+                            if is_rate_limited_text(_error_text(err)):
+                                round_rate_limited = err
+                                break
                             if _is_retryable_server_error(err) and attempt < 2:
                                 wait = 5 * (attempt + 1)
                                 _LOGGER.warning(
@@ -1330,6 +1619,28 @@ class HonClient:
                     # first snapshot would get NO entities until a reload. Re-raise so the
                     # first refresh fails -> ConfigEntryNotReady -> HA retries setup until
                     # the full inventory loads. (Also surfaces genuine setup-time bugs.)
+                    # The tolerance below never keeps an appliance whose commands are
+                    # still not reloaded (failed, or never tried because the round
+                    # stopped first): kept, it would have no command entities until a
+                    # reload.
+                    if (
+                        not self._first_poll_done
+                        and not self._commands_unresolved(appliance)
+                        and _first_poll_tolerates(appliance, err)
+                    ):
+                        # The entry starts with what the setup read seconds ago; the next
+                        # poll refreshes it or, failing again, marks it unavailable as
+                        # any later failure does. Before, this one appliance failed the
+                        # whole entry (the kind of fault of issue #76).
+                        _LOGGER.warning(
+                            "First poll failed for '%s'; kept with the data read at setup",
+                            redact_id(_get_name(appliance)),
+                        )
+                        data[self._appliance_id(appliance)] = self._build_appliance_entry(
+                            appliance
+                        )
+                        failed_appliances.append((redact_id(_get_name(appliance)), err))
+                        continue
                     if not self._first_poll_done:
                         # Same code-preservation as the all-failed path (CR#6): a bare
                         # RuntimeError would classify to UNKNOWN. Reuse the helper (with

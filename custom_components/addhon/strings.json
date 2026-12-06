@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Sign in with your hOn account",
-        "description": "Enter your Haier hOn app credentials. Same email and password you use on the mobile app.\n\n⚠️ This integration is unofficial and uses the hOn API without authorization from Haier.",
+        "description": "Enter your Haier hOn app credentials. Same email and password you use on the mobile app.\n\nThis integration is unofficial and uses the hOn API without authorization from Haier.",
         "data": {
           "email": "Email",
           "password": "Password",
@@ -116,9 +116,30 @@
   "device": {
     "diagnostics": {
       "name": "addhOn diagnostics"
+    },
+    "lc_washer": {
+      "name": "{name} Washer"
+    },
+    "lc_dryer": {
+      "name": "{name} Dryer"
     }
   },
   "entity": {
+    "event": {
+      "laundry_cycle": {
+        "name": "Cycle",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "program_finished": "Program finished",
+              "care_started": "Care phase started",
+              "care_finished": "Care phase finished",
+              "cycle_ended": "Cycle ended"
+            }
+          }
+        }
+      }
+    },
     "sensor": {
       "state": {
         "name": "Status",
@@ -176,6 +197,9 @@
       },
       "errors": {
         "name": "Errors"
+      },
+      "anti_crease_time": {
+        "name": "Anti-crease time"
       },
       "delay_time": {
         "name": "Start delay"
@@ -245,6 +269,9 @@
       "ac_total_energy": {
         "name": "Air conditioner total energy"
       },
+      "ac_power": {
+        "name": "Air conditioner power"
+      },
       "pm25": {
         "name": "PM2.5"
       },
@@ -269,6 +296,15 @@
       "water_hardness": {
         "name": "Water hardness"
       },
+      "eco_index": {
+        "name": "Eco index"
+      },
+      "water_efficiency": {
+        "name": "Water efficiency"
+      },
+      "water_saving": {
+        "name": "Water saving"
+      },
       "current_wash_cycle": {
         "name": "Current cycle"
       },
@@ -283,6 +319,12 @@
       },
       "softener_weight": {
         "name": "Softener dispensed"
+      },
+      "liquid_detergent_dose": {
+        "name": "Liquid detergent dose"
+      },
+      "powder_detergent_dose": {
+        "name": "Powder detergent dose"
       },
       "estimated_weight": {
         "name": "Estimated weight"
@@ -337,6 +379,9 @@
       },
       "probe_temp_2": {
         "name": "Probe 2 temperature"
+      },
+      "probe_target_temp_1": {
+        "name": "Probe 1 target temperature"
       },
       "salt_level": {
         "name": "Salt level",
@@ -609,6 +654,18 @@
           "cheese": "Cheese",
           "fruit_and_veg": "Fruit and vegetables"
         }
+      },
+      "eco_window": {
+        "name": "Eco window"
+      },
+      "compressor_energy": {
+        "name": "Compressor energy"
+      },
+      "heater_energy": {
+        "name": "Electric heater energy"
+      },
+      "heat_produced": {
+        "name": "Heat produced"
       }
     },
     "binary_sensor": {
@@ -617,6 +674,15 @@
       },
       "door_lock": {
         "name": "Door locked"
+      },
+      "pause": {
+        "name": "Paused"
+      },
+      "auto_detergent": {
+        "name": "Automatic detergent dosing"
+      },
+      "auto_softener": {
+        "name": "Automatic softener dosing"
       },
       "child_lock": {
         "name": "Child lock"
@@ -633,6 +699,9 @@
       "dry_clean_needed": {
         "name": "Condenser clean needed"
       },
+      "water_tank_full": {
+        "name": "Water tank full"
+      },
       "connectivity": {
         "name": "Connectivity"
       },
@@ -641,6 +710,9 @@
       },
       "preheat": {
         "name": "Preheating"
+      },
+      "probe_connected_1": {
+        "name": "Probe 1 connected"
       },
       "extra_dry": {
         "name": "Extra dry in use"
@@ -653,6 +725,9 @@
       },
       "eco_express": {
         "name": "Eco express in use"
+      },
+      "add_dish": {
+        "name": "Dishes can be added"
       },
       "keep_fresh": {
         "name": "Keep fresh"
@@ -827,20 +902,32 @@
       },
       "combi_mode_zone6": {
         "name": "Zone 6 bridged"
+      },
+      "vacation_active": {
+        "name": "Vacation mode"
+      },
+      "defrost": {
+        "name": "Defrost"
       }
     },
     "switch": {
       "boost": {
         "name": "Boost"
       },
+      "sterilization_schedule": {
+        "name": "Scheduled sterilization"
+      },
       "sleep": {
-        "name": "Sleep mode"
+        "name": "Night mode"
       },
       "mute": {
-        "name": "Mute"
+        "name": "Silent mode"
       },
       "eco": {
-        "name": "Eco"
+        "name": "Key beep"
+      },
+      "eco_mode": {
+        "name": "ECO mode"
       },
       "rapid": {
         "name": "Rapid"
@@ -905,6 +992,9 @@
       "anticrease": {
         "name": "Anti-crease"
       },
+      "anti_crease_status": {
+        "name": "Anti-crease"
+      },
       "good_night": {
         "name": "Good night"
       },
@@ -934,6 +1024,9 @@
       },
       "anti_crease_time": {
         "name": "Anti-crease time"
+      },
+      "best_ironing": {
+        "name": "Best ironing"
       },
       "pause": {
         "name": "Pause"
@@ -1020,6 +1113,12 @@
       },
       "delay_off_time": {
         "name": "Switch-off delay"
+      },
+      "sterilization_interval": {
+        "name": "Sterilization interval"
+      },
+      "sterilization_temperature": {
+        "name": "Sterilization temperature"
       }
     },
     "select": {
@@ -1072,6 +1171,15 @@
           "fruit_and_veg": "Fruit and vegetables"
         }
       },
+      "wine_program": {
+        "name": "Program"
+      },
+      "wine_program_zone2": {
+        "name": "Zone 2 program"
+      },
+      "wine_program_zone3": {
+        "name": "Zone 3 program"
+      },
       "spin_speed": {
         "name": "Spin speed"
       },
@@ -1087,7 +1195,45 @@
           "hang_dry": "Hang dry",
           "smart_dry": "Smart dry",
           "wool_dry": "Wool dry",
-          "ready_to_wear": "Ready to wear"
+          "ready_to_wear": "Ready to wear",
+          "no_dry": "No drying"
+        }
+      },
+      "dry_time": {
+        "name": "Drying time",
+        "state": {
+          "10": "10 min",
+          "15": "15 min",
+          "20": "20 min",
+          "25": "25 min",
+          "30": "30 min",
+          "35": "35 min",
+          "40": "40 min",
+          "45": "45 min",
+          "50": "50 min",
+          "55": "55 min",
+          "59": "59 min",
+          "60": "60 min",
+          "70": "70 min",
+          "75": "75 min",
+          "80": "80 min",
+          "90": "90 min",
+          "95": "95 min",
+          "100": "100 min",
+          "105": "105 min",
+          "110": "110 min",
+          "120": "120 min",
+          "130": "130 min",
+          "135": "135 min",
+          "140": "140 min",
+          "150": "150 min",
+          "160": "160 min",
+          "170": "170 min",
+          "180": "180 min",
+          "190": "190 min",
+          "200": "200 min",
+          "210": "210 min",
+          "220": "220 min"
         }
       },
       "temp_level": {
@@ -1118,6 +1264,38 @@
       },
       "rinse_iterations": {
         "name": "Number of rinses"
+      },
+      "stain_type": {
+        "name": "Stain type",
+        "state": {
+          "none": "None",
+          "wine": "Wine",
+          "grass": "Grass",
+          "soil": "Soil",
+          "blood": "Blood",
+          "milk": "Milk",
+          "cooking_oil": "Cooking oil",
+          "tea": "Tea",
+          "coffee": "Coffee",
+          "chocolate": "Chocolate",
+          "lip_gloss": "Lip gloss",
+          "curry": "Curry",
+          "milk_tea": "Milk tea",
+          "chili_oil": "Chili oil",
+          "blue_ink": "Blue ink",
+          "color_pencil": "Color pencil",
+          "shoe_cream": "Shoe cream",
+          "oil_pastel": "Oil pastel",
+          "blueberry": "Blueberry",
+          "sweat": "Sweat",
+          "egg": "Egg",
+          "ketchup": "Ketchup",
+          "baby_food": "Baby food",
+          "soy_sauce": "Soy sauce",
+          "bean_paste": "Bean paste",
+          "chili_sauce": "Chili sauce",
+          "fruit": "Fruit"
+        }
       },
       "fan_direction_vertical": {
         "name": "Vertical fan direction",
@@ -1196,6 +1374,9 @@
       },
       "reset_debug": {
         "name": "Reset debug"
+      },
+      "vacation_clear": {
+        "name": "Cancel vacation"
       }
     },
     "fan": {
@@ -1234,16 +1415,25 @@
       "message": "The water heater does not accept commands right now: check errors and remote control on its panel."
     },
     "hpwh_vacation_active": {
-      "message": "Not available while holiday mode is on."
+      "message": "Not available while vacation mode is on."
     },
     "invalid_setpoint": {
       "message": "Value {value} is not allowed (allowed: {allowed})."
+    },
+    "wine_temperature_no_program": {
+      "message": "No program of this zone accepts {value} °C (accepted: {allowed}). Nothing was sent."
     },
     "program_not_found": {
       "message": "Program \"{program}\" was not found."
     },
     "program_not_supported": {
       "message": "Program \"{program}\" is not supported by this device."
+    },
+    "remote_control_off": {
+      "message": "Remote control is off on the appliance: turn it on from the appliance panel to start a program from Home Assistant."
+    },
+    "hvac_mode_not_supported": {
+      "message": "HVAC mode \"{mode}\" is not supported by this device."
     },
     "setpoint_cleared_modes": {
       "message": "The appliance was choosing this temperature, so the active modes were switched off. Set the temperature again."
@@ -1255,10 +1445,10 @@
       "message": "The purifier must be confirmed running to change this."
     },
     "refresh_after_command_failed": {
-      "message": "Refresh after the command failed."
+      "message": "Could not refresh the data after the command."
     },
     "refresh_after_command_failed_error": {
-      "message": "Refresh after the command failed: {error}"
+      "message": "Could not refresh the data after the command: {error}"
     },
     "swing_not_supported": {
       "message": "This device does not support vertical swing."
@@ -1268,9 +1458,44 @@
     },
     "speed_not_supported": {
       "message": "This purifier runs in discrete modes and has no fan speed. Set a preset mode instead of a percentage."
+    },
+    "hpwh_write_not_supported": {
+      "message": "This water heater does not take this setting from Home Assistant: its series or its command schema is not supported."
+    },
+    "hpwh_vacation_dates_order": {
+      "message": "The vacation must end after the day it starts."
+    },
+    "hpwh_sterilization_unreadable": {
+      "message": "The current sterilization settings cannot be read, so they cannot be sent back unchanged: try again after the next update."
+    },
+    "hpwh_eco_first": {
+      "message": "Switch the water heater to Eco first."
+    },
+    "hpwh_eco_days_invalid": {
+      "message": "With different windows per day, choose one or more consecutive days, Monday to Sunday."
+    },
+    "hpwh_eco_different_only": {
+      "message": "Days and other windows apply only to the different scheme."
+    },
+    "hpwh_eco_window_invalid": {
+      "message": "Window {window} is not valid: write HH:MM-HH:MM, minutes 00, 15, 30 or 45, ending after it starts, not overlapping another window."
+    },
+    "hpwh_eco_too_many_windows": {
+      "message": "At most 3 windows per set."
     }
   },
   "issues": {
+    "inventory_changed": {
+      "title": "The appliances of your hOn account have changed",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Reload the integration",
+            "description": "Since this integration was last loaded, the appliance list of your hOn account changed: {added} added, {removed} removed, {updated} with a new firmware or series.\n\nSubmit to reload the integration and pick up the change. Until then, appliances removed from the account are no longer read and show as unavailable. This notice also clears itself if the list goes back to how it was."
+          }
+        }
+      }
+    },
     "ref_program_select_replaced": {
       "title": "The fridge program dropdown has been replaced",
       "description": "Your fridge's single program dropdown (`select.…_ref_program`) was removed, because the appliance does not work that way: Super Cool, Super Freeze, Auto-set and Holiday are four independent settings and can run at the same time, and turning one off used to turn the other three off with it.\n\nThey are now four switches. The My Zone drawer has its own mode select, and each downloaded preset has a button that sends it.\n\n**Any automation or script that called `select.select_option` on the old entity needs updating.** It will not report an error: Home Assistant answers a call to an entity that no longer exists with a warning in the log and a successful service call, so the automation keeps running and does nothing.\n\nDismiss this notice once you have checked."

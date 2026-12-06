@@ -464,7 +464,8 @@ class Tier2TableTest(unittest.TestCase):
         self.assertEqual(
             _sensor_keys("DW"),
             ["state", "program_name", "remaining_time", "delay_time", "salt_level",
-             "rinse_aid_level", "water_hardness", "wash_temperature", "errors"],
+             "rinse_aid_level", "water_hardness", "wash_temperature", "errors",
+             "eco_index", "water_efficiency", "water_saving"],
         )
 
     def test_oven_full_keys(self) -> None:
@@ -472,7 +473,7 @@ class Tier2TableTest(unittest.TestCase):
             _sensor_keys("OV"),
             ["state", "program_name", "temp_cavity", "remaining_time",
              "delay_time", "program_duration", "probe_temp_1", "probe_temp_2",
-             "errors"],
+             "probe_target_temp_1", "errors"],
         )
 
     def test_wine_full_keys(self) -> None:
@@ -501,13 +502,17 @@ class Tier2TableTest(unittest.TestCase):
         from custom_components.addhon.sensor import SENSORS
 
         # Historic types keep their CORE sensors always-created (gated=False); only
-        # the optional gvigroux-harvested add-ons (air-quality / auto-dose) are gated.
+        # the optional gvigroux-harvested add-ons (air-quality / auto-dose) are gated,
+        # the programme's detergent doses (gated on the catalogue), and the AC power
+        # reading, which only the metering firmware reports (#147).
         expected_gated = {
-            "AC": {"pm10", "voc", "co", "air_quality"},
+            "AC": {"power", "pm10", "voc", "co", "air_quality"},
             "WM": {"current_wash_cycle", "remaining_rinses", "detergent_level",
-                   "detergent_weight", "softener_weight", "estimated_weight"},
+                   "detergent_weight", "softener_weight", "liquid_detergent_dose",
+                   "powder_detergent_dose", "estimated_weight"},
             "WD": {"current_wash_cycle", "remaining_rinses", "detergent_level",
-                   "detergent_weight", "softener_weight", "estimated_weight"},
+                   "detergent_weight", "softener_weight", "liquid_detergent_dose",
+                   "powder_detergent_dose", "estimated_weight"},
             "TD": set(),
         }
         for app_type, gated_keys in expected_gated.items():
@@ -1289,19 +1294,50 @@ class ConstMapTest(unittest.TestCase):
 
 
 class PauseSwitchTest(unittest.IsolatedAsyncioTestCase):
-    def _switch(self, mach_mode: str):
+    def _switch(self, mach_mode, kind: str = "WM", **extra):
         sw = _mod("homeassistant.components.switch")
         sw.SwitchEntity = getattr(sw, "SwitchEntity", type("SwitchEntity", (), {}))
         from custom_components.addhon.switch import HonWashingMachinePauseSwitch
 
-        data = {"x-1": {"type": "WM", "name": "Dev",
-                        "attributes": {"machMode": mach_mode}, "settings": {}}}
+        attributes = {"machMode": mach_mode, **extra}
+        data = {"x-1": {"type": kind, "name": "Dev",
+                        "attributes": attributes, "settings": {}}}
         return HonWashingMachinePauseSwitch(FakeCoordinator(data), "x-1", None)
 
     def test_is_on_only_when_paused(self) -> None:
         self.assertTrue(self._switch("3").is_on)   # 3 = PAUSE_MODE
         self.assertFalse(self._switch("2").is_on)  # 2 = EXECUTION (running)
         self.assertFalse(self._switch("0").is_on)
+
+    def test_is_on_while_the_end_of_cycle_tumbling_is_paused(self) -> None:
+        # The app reads PAUSE at machMode 7 + phase 20 + pause 1 on the washers.
+        for kind in ("WM", "WD"):
+            for mode in ("7", 7, "7.0", 7.0):
+                with self.subTest(kind=kind, mode=mode):
+                    self.assertTrue(
+                        self._switch(mode, kind, prPhase="20", pause="1").is_on
+                    )
+            with self.subTest(kind=kind, numeric=True):
+                self.assertTrue(self._switch(7, kind, prPhase=20, pause=1).is_on)
+
+    def test_is_off_while_the_end_of_cycle_tumbling_runs(self) -> None:
+        for kind in ("WM", "WD"):
+            with self.subTest(kind=kind):
+                self.assertFalse(self._switch("7", kind, prPhase="20", pause="0").is_on)
+                self.assertFalse(self._switch("7", kind, prPhase="0", pause="1").is_on)
+                self.assertFalse(self._switch("7", kind, pause="1").is_on)
+
+    def test_is_off_at_rest_or_after_a_stop_with_pause_left_at_one(self) -> None:
+        for kind in ("WM", "WD"):
+            with self.subTest(kind=kind):
+                self.assertFalse(self._switch("1", kind, prPhase="0", pause="1").is_on)
+                self.assertFalse(self._switch("1", kind, prPhase="20", pause="1").is_on)
+
+    def test_other_types_keep_reading_only_the_pause_mode(self) -> None:
+        for kind in ("TD", "DW"):
+            with self.subTest(kind=kind):
+                self.assertFalse(self._switch("7", kind, prPhase="20", pause="1").is_on)
+                self.assertTrue(self._switch("3", kind).is_on)
 
 
 class Tier2BinaryGatingTest(unittest.IsolatedAsyncioTestCase):
@@ -1355,6 +1391,46 @@ class Tier2BinaryGatingTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(by_id["x-1_filter_change"].is_on)
         self.assertFalse(by_id["x-1_ch2o_cleaning"].is_on)
+
+
+class WaterTankFullBinaryTest(unittest.IsolatedAsyncioTestCase):
+    """Dryer water tank full: the app's dryer dashboard popup on `message` '4'
+    (apk2 decomp.txt @2748665-2748700); dryer-only, created only with `message`."""
+
+    async def _tank(self, value):
+        added = await _build_binary("TD", {"message": value})
+        return next(e for e in added if e._attr_unique_id == "x-1_water_tank_full")
+
+    async def test_on_only_at_4(self) -> None:
+        self.assertTrue((await self._tank("4")).is_on)
+        self.assertTrue((await self._tank(4)).is_on)
+        for value in ("0", "18", "40", ""):
+            with self.subTest(value=value):
+                self.assertFalse((await self._tank(value)).is_on)
+
+    async def test_a_problem_sensor_with_its_own_name(self) -> None:
+        from homeassistant.components.binary_sensor import BinarySensorDeviceClass
+
+        tank = await self._tank("0")
+        self.assertEqual(
+            BinarySensorDeviceClass.PROBLEM, tank.entity_description.device_class
+        )
+        self.assertEqual("water_tank_full", tank._attr_translation_key)
+
+    async def test_not_created_without_message(self) -> None:
+        added = await _build_binary("TD", {"doorStatus": "0"})
+        self.assertNotIn(
+            "x-1_water_tank_full", {e._attr_unique_id for e in added}
+        )
+
+    async def test_never_on_a_washer(self) -> None:
+        for app_type in ("WM", "WD"):
+            with self.subTest(app_type=app_type):
+                self.assertNotIn("water_tank_full", _binary_keys(app_type))
+                added = await _build_binary(app_type, {"message": "4"})
+                self.assertNotIn(
+                    "x-1_water_tank_full", {e._attr_unique_id for e in added}
+                )
 
 
 class ConnectivityBinaryTest(unittest.IsolatedAsyncioTestCase):

@@ -340,7 +340,7 @@ class ApiRequestShapeTest(unittest.TestCase):
             ),
             "load_maintenance": (
                 f"{API_URL}/commands/v1/maintenance-cycle",
-                {"macAddress": mac},
+                {"macAddress": mac, "applianceType": "REF"},
             ),
         }
         for method_name, (exp_url, exp_params) in cases.items():
@@ -351,6 +351,25 @@ class ApiRequestShapeTest(unittest.TestCase):
                 self.assertEqual(verb, "GET")
                 self.assertEqual(url, exp_url)
                 self.assertEqual(kwargs.get("params"), exp_params)
+
+    def test_load_maintenance_sends_the_appliance_type_as_the_app_does(self) -> None:
+        # The app reads `maintenance-cycle` with `macAddress` and `applianceType`, and a
+        # `unit` only for an appliance with a `unitName` (apk2 decomp.txt
+        # @1346942-1346975; `apk2/analysis/issue138-beta3/21`); the type is the one the
+        # statistics read sends. No `unit` here.
+        app = FakeAppliance()
+        app.appliance_type = "WM"
+        conn = FakeConnection({"payload": {}})
+        _run(_call(conn).load_maintenance(app))
+        verb, url, kwargs = conn.calls[0]
+        self.assertEqual("GET", verb)
+        self.assertEqual(f"{API_URL}/commands/v1/maintenance-cycle", url)
+        self.assertEqual(
+            {"macAddress": "AA:BB:CC:DD:EE:FF", "applianceType": "WM"}, kwargs.get("params")
+        )
+        statistics = FakeConnection({"payload": {}})
+        _run(_call(statistics).load_statistics_v2(app))
+        self.assertEqual(statistics.calls[0][2]["params"], kwargs["params"])
 
     def test_load_aws_token_request(self) -> None:
         conn = FakeConnection({"payload": {"tokenSigned": "T"}})
@@ -667,6 +686,128 @@ class SendCommandTest(unittest.TestCase):
         self.assertIn("7", errors)                # resultCode in the ERROR line
         self.assertIn("***", blob)                # redaction marker
 
+    def test_send_command_failure_names_the_cloud_error_at_error_level(self) -> None:
+        # #126: the cloud's own handler failed (an AWS Lambda that could not start) and
+        # answered without a resultCode. The ERROR line said only resultCode=None. It
+        # now names the errorType; the free-text errorMessage stays in the DEBUG
+        # payload line (PR #127 review, C1: no shape-based scrubbing makes vendor free
+        # text safe for a line that is always emitted).
+        self._patch_clock("2026-06-18T12:34:56.789012")
+        app = FakeAppliance()
+        conn = FakeConnection({
+            "payload": {
+                "errorMessage": "Unable to import module 'handler': No module named 'lib'"
+                                f" (device {app.mac_address})",
+                "errorType": "Runtime.ImportModuleError",
+                "requestId": "",
+                "stackTrace": [],
+            },
+            "authInfo": {},
+        })
+        logger = "custom_components.addhon.client.transport.api"
+        with self.assertLogs(logger, level="DEBUG") as cm:
+            ok = _run(_call(conn).send_command(app, "settings", {"tempSel": "23"}, {}))
+        self.assertFalse(ok)
+        errors = "\n".join(r.getMessage() for r in cm.records if r.levelno == logging.ERROR)
+        self.assertEqual(
+            "hOn send_command failed: command=settings resultCode=None"
+            " error=Runtime.ImportModuleError",
+            errors,
+        )
+        debug = "\n".join(r.getMessage() for r in cm.records if r.levelno == logging.DEBUG)
+        self.assertIn("No module named 'lib'", debug)
+        self.assertNotIn(app.mac_address, debug)
+
+    def test_an_error_message_alone_never_reaches_the_error_line(self) -> None:
+        self._patch_clock("2026-06-18T12:34:56.789012")
+        conn = FakeConnection({"payload": {"errorMessage": "denied for 415-555-0123"}})
+        logger = "custom_components.addhon.client.transport.api"
+        with self.assertLogs(logger, level="ERROR") as cm:
+            _run(_call(conn).send_command(FakeAppliance(), "settings", {}, {}))
+        errors = [r.getMessage() for r in cm.records if r.levelno == logging.ERROR]
+        self.assertEqual(["hOn send_command failed: command=settings resultCode=None"], errors)
+
+    def test_send_command_failure_without_a_cloud_error_keeps_its_line(self) -> None:
+        self._patch_clock("2026-06-18T12:34:56.789012")
+        conn = FakeConnection({"payload": {"resultCode": "7"}})
+        logger = "custom_components.addhon.client.transport.api"
+        with self.assertLogs(logger, level="ERROR") as cm:
+            _run(_call(conn).send_command(FakeAppliance(), "setParameters", {}, {}))
+        errors = [r.getMessage() for r in cm.records if r.levelno == logging.ERROR]
+        self.assertEqual(
+            ["hOn send_command failed: command=setParameters resultCode=7"], errors
+        )
+
+    def test_the_cloud_error_text_masks_what_could_name_someone(self) -> None:
+        # The errorType is still the vendor's text on a line always emitted and pasted
+        # into public issues: anything shaped like an identity is masked.
+        secrets = {
+            "email": "mario.rossi+hon@example.co.uk",
+            "jwt": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+            "uuid": "eu-west-1:3f2a9c1e-7b4d-4e8f-9a0b-1c2d3e4f5a6b",
+            "salesforce id": "001000000000000AAA",
+            "hex": "a3f9c2e81b7d4f60a3f9c2e81b7d4f60",
+            "serial": "0021800012345ABC67890",
+            "mac": "AA:BB:CC:DD:EE:FF",
+        }
+        for name, secret in secrets.items():
+            with self.subTest(name=name):
+                text = api_mod._scrub_cloud_text(f"Forbidden: denied for {secret} now")
+                self.assertNotIn(secret, text)
+                self.assertIn("***", text)
+                self.assertTrue(text.startswith("Forbidden: denied for "), text)
+                self.assertTrue(text.endswith(" now"), text)
+                self.assertNotIn(secret, api_mod._cloud_error({"errorType": secret}))
+
+    def test_the_cloud_error_text_keeps_the_words_that_explain_it(self) -> None:
+        for text in (
+            "Runtime.ImportModuleError",
+            "Task timed out after 30.03 seconds",
+            "Rate exceeded at 2026-10-12T15:16:33.597Z",
+            "ConditionalCheckFailedException",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(text, api_mod._scrub_cloud_text(text))
+        self.assertEqual(
+            "Runtime.ImportModuleError",
+            api_mod._cloud_error({"errorType": "Runtime.ImportModuleError"}),
+        )
+
+    def test_the_cloud_error_text_is_scrubbed_in_linear_time(self) -> None:
+        # PR #127 review: the email pattern restarted at every position of a long run
+        # without "@" (32 KB took 2.8 s on the client loop).
+        import time
+
+        for message in ("a" * 300_000, "a." * 150_000, "x1" * 150_000):
+            with self.subTest(size=len(message), head=message[:4]):
+                start = time.perf_counter()
+                text = api_mod._cloud_error({"errorType": message})
+                self.assertLess(time.perf_counter() - start, 0.2)
+                self.assertLessEqual(len(text), 300)
+
+    def test_a_token_cut_by_the_scan_bound_never_shows_a_fragment(self) -> None:
+        # Masking shortens the text, so what follows the scan bound could slide into
+        # the 300 characters printed: a token the bound cut in two must go entirely.
+        token = "t0k3n" + "9" * 12  # 17 characters, masked to "***"
+        count = (api_mod._CLOUD_ERROR_SCAN_CHARS - 10) // (len(token) + 1)
+        filler = " ".join([token] * count)
+        secret = "Zq7" * 20  # starts just before the bound, ends well after it
+        self.assertLess(len(filler), api_mod._CLOUD_ERROR_SCAN_CHARS)
+        self.assertGreater(len(filler) + 1 + len(secret), api_mod._CLOUD_ERROR_SCAN_CHARS)
+        text = api_mod._scrub_cloud_text(filler + " " + secret)
+        for size in range(4, len(secret)):
+            self.assertNotIn(secret[:size], text, size)
+
+    def test_send_command_failure_bounds_a_long_cloud_error(self) -> None:
+        self._patch_clock("2026-06-18T12:34:56.789012")
+        conn = FakeConnection({"payload": {"errorType": "m" * 5000}})
+        logger = "custom_components.addhon.client.transport.api"
+        with self.assertLogs(logger, level="ERROR") as cm:
+            _run(_call(conn).send_command(FakeAppliance(), "settings", {}, {}))
+        errors = [r.getMessage() for r in cm.records if r.levelno == logging.ERROR]
+        self.assertEqual(1, len(errors))
+        self.assertLess(len(errors[0]), 500)
+
     def test_send_command_raising_logs_the_redacted_payload(self) -> None:
         # #99: a 500 surfaces as an exception out of the connection, before any
         # resultCode, and the payload that caused it was nowhere in the log -- beta4's
@@ -705,6 +846,199 @@ class SendCommandTest(unittest.TestCase):
                 self.assertEqual(kept, "dryLevel" in sent)
                 self.assertEqual("40", sent["temp"])
                 self.assertIn("dryLevel", params)  # the caller's mapping is not touched
+
+    def test_send_command_strips_water_hard_off_every_start_program(self) -> None:
+        # The app's send epic deletes `waterHard` from every startProgram, whatever the
+        # type (apk2 decomp.txt:3477640-3477661): it is a setting, set through
+        # setParameters. No body of the official app in diagnostics/ carries it.
+        cases = (
+            ("WD", "startProgram", None, False),
+            ("DW", "startProgram", None, False),
+            ("WM", "startProgram", None, False),
+            ("DW", "settings", None, True),
+            ("WM", "setParameters", None, True),
+            ("HW", "settings", "setParameters", True),
+            ("WD", "startProgramAlias", "startProgram", False),
+        )
+        for appliance_type, command, wire_command, kept in cases:
+            with self.subTest(appliance_type=appliance_type, command=command):
+                self._patch_clock("2026-06-18T12:34:56.789012")
+                conn = FakeConnection({"payload": {"resultCode": "0"}})
+                app = FakeAppliance()
+                app.appliance_type = appliance_type
+                params = {"waterHard": "1", "temp": "40"}
+                _run(_call(conn).send_command(
+                    app, command, params, {}, wire_command=wire_command
+                ))
+                sent = conn.calls[0][2]["json"]["parameters"]
+                self.assertEqual(kept, "waterHard" in sent)
+                self.assertEqual("40", sent["temp"])
+                self.assertIn("waterHard", params)  # the caller's mapping is not touched
+
+
+class SendCommandCycleLogTest(unittest.TestCase):
+    """Each command sent, and how the cloud answered, in the cycle log (issue #138)."""
+
+    _TIMESTAMP = "2026-06-18T12:34:56.789Z"
+
+    def setUp(self) -> None:
+        SendCommandTest._patch_clock(self, "2026-06-18T12:34:56.789012")
+
+    @staticmethod
+    def _appliance(log):
+        app = FakeAppliance()
+        app.appliance_type = "WM"
+        app.cycle_log = log
+        return app
+
+    def test_send_command_logs_its_outcome(self) -> None:
+        from custom_components.addhon.client.engine.cycle_log import CycleLog
+
+        log = CycleLog()
+        app = self._appliance(log)
+        accepted = FakeConnection({"payload": {"resultCode": "0"}})
+        self.assertTrue(_run(_call(accepted).send_command(
+            app, "startProgram", {"temp": "40"}, {}, "hqd_cottons")))
+        rejected = FakeConnection({"payload": {"resultCode": "7", "errorType": "Some.Error"}})
+        with self.assertLogs("custom_components.addhon.client.transport.api", "ERROR"):
+            self.assertFalse(_run(_call(rejected).send_command(app, "settings", {}, {})))
+        raising = _RaisingConnection(RuntimeError("hOn server error (status 500)"))
+        with self.assertRaises(RuntimeError):
+            _run(_call(raising).send_command(app, "pauseProgram", {}, {}))
+        rows = [
+            {k: event.get(k) for k in ("name", "programme", "sent", "outcome", "result_code",
+                                       "error")}
+            for event in log.snapshot()["events"]
+        ]
+        self.assertEqual(
+            [
+                {"name": "startProgram", "programme": "HQD_COTTONS", "sent": self._TIMESTAMP,
+                 "outcome": "accepted", "result_code": None, "error": None},
+                {"name": "settings", "programme": None, "sent": self._TIMESTAMP,
+                 "outcome": "rejected", "result_code": "7", "error": "Some.Error"},
+                {"name": "pauseProgram", "programme": None, "sent": self._TIMESTAMP,
+                 "outcome": "raised", "result_code": None, "error": "RuntimeError"},
+            ],
+            rows,
+        )
+        self.assertNotIn(app.mac_address, json.dumps(log.snapshot()))
+
+    _HW90 = "HW90-B14387TU1-S"
+    _BED_LINEN = "PROGRAMS.WM_WD.IOT_WASH_BED_LINEN"
+
+    def _hw90(self, log, conn):
+        """The HW90's bed-linen category as the engine holds it: the start schema of its
+        dump (tests/fixtures/wm_haier_hw90_b14387tu1s), the catalogue's ancillaries and
+        duration tables and the model's attributes (tests/fixtures/wm_hqd_duration)."""
+        from custom_components.addhon.client.engine.appliance import HonAppliance
+        from custom_components.addhon.client.engine.commands import HonCommand
+
+        root = Path(__file__).resolve().parent / "fixtures"
+        params = json.loads(
+            (root / "wm_haier_hw90_b14387tu1s" / "startprogram_params.json").read_text()
+        )["startprogram_params"]
+        model = json.loads(
+            (root / "wm_hqd_duration" / "cases.json").read_text()
+        )["models"][self._HW90]
+        catalogue = model["categories"][self._BED_LINEN]
+        schema = {
+            "parameters": {
+                k: v for k, v in params.items() if k not in catalogue["ancillaryParameters"]
+            },
+            "ancillaryParameters": catalogue["ancillaryParameters"],
+            "remainingTimes": catalogue["remainingTimes"],
+        }
+        app = self._appliance(log)
+        app.model_attributes = dict(model["model_attributes"])
+        app.brand, app.zone, app.api = "Haier", 0, _call(conn)
+        app.sync_payload_to_params = lambda params: None
+        app.sync_params_to_command = lambda name: None
+        command = HonCommand("startProgram", schema, app, category_name=self._BED_LINEN)
+        app.commands = {
+            "startProgram": types.SimpleNamespace(categories={"iot_wash_bed_linen": command})
+        }
+        # The engine's own estimate, on this double: the transport only asks for it.
+        app.start_estimate = types.MethodType(HonAppliance.start_estimate, app)
+        return app, command
+
+    def test_a_washer_start_logs_the_estimated_duration(self) -> None:
+        from custom_components.addhon.client.engine.cycle_log import CycleLog
+
+        log = CycleLog()
+        conn = FakeConnection({"payload": {"resultCode": "0"}})
+        app, command = self._hw90(log, conn)
+        self.assertTrue(_run(command.send()))
+        self.assertEqual("115", conn.calls[0][2]["json"]["parameters"]["prCode"])
+        [event] = [e for e in log.snapshot()["events"] if e["kind"] == "command"]
+        # 40 degrees, 1400 rpm, two rinses: 86 minutes, as the app computes it.
+        self.assertEqual(("accepted", 86), (event["outcome"], event["estimated_min"]))
+        # Any other command, or a start of a type without the estimate, has none.
+        self.assertTrue(_run(_call(conn).send_command(app, "settings", {}, {})))
+        app.appliance_type = "DW"
+        self.assertTrue(_run(_call(conn).send_command(
+            app, "startProgram", {}, {}, self._BED_LINEN)))
+        for event in [e for e in log.snapshot()["events"] if e["kind"] == "command"][1:]:
+            with self.subTest(name=event["name"]):
+                self.assertNotIn("estimated_min", event)
+
+    def test_an_appliance_without_an_estimate_logs_none(self) -> None:
+        from custom_components.addhon.client.engine.cycle_log import CycleLog
+
+        def boom(*args):
+            raise RuntimeError("boom")
+
+        log = CycleLog()
+        conn = FakeConnection({"payload": {"resultCode": "0"}})
+        app, command = self._hw90(log, conn)
+        # An estimate that raises, one that is not a whole number, an appliance whose
+        # engine has none, and one without the method at all (a double).
+        for estimate in (boom, lambda *args: 86.0, lambda *args: None, None):
+            with self.subTest(estimate=estimate):
+                if estimate is None:
+                    del app.start_estimate
+                else:
+                    app.start_estimate = estimate
+                self.assertTrue(_run(command.send()))
+        events = [e for e in log.snapshot()["events"] if e["kind"] == "command"]
+        self.assertEqual([("accepted", None)] * 4,
+                         [(e["outcome"], e["estimated_min"]) for e in events])
+
+    def test_the_transport_asks_the_appliance_with_the_body_sent(self) -> None:
+        from custom_components.addhon.client.engine.cycle_log import CycleLog
+
+        asked = []
+        app = self._appliance(CycleLog())
+        app.start_estimate = lambda *args: asked.append(args) or 71
+        conn = FakeConnection({"payload": {"resultCode": "0"}})
+        self.assertTrue(_run(_call(conn).send_command(
+            app, "startProgram", {"temp": "30"}, {"suggestedLoadW": "9"}, "hqd_cottons")))
+        self.assertEqual(
+            [("startProgram", "HQD_COTTONS", {"temp": "30"}, {"suggestedLoadW": "9"})], asked
+        )
+        [event] = app.cycle_log.snapshot()["events"]
+        self.assertEqual(71, event["estimated_min"])
+
+    def test_the_transport_does_not_import_the_engine(self) -> None:
+        source = Path(api_mod.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("engine", "".join(
+            line for line in source.splitlines() if line.startswith(("from ", "import "))
+        ))
+
+    def test_a_raising_cycle_log_does_not_change_the_result(self) -> None:
+        class _Broken:
+            def command(self, **kwargs):
+                raise RuntimeError("broken log")
+
+        app = self._appliance(_Broken())
+        conn = FakeConnection({"payload": {"resultCode": "0"}})
+        self.assertTrue(_run(_call(conn).send_command(app, "settings", {}, {})))
+        conn = FakeConnection({"payload": {"resultCode": "7"}})
+        with self.assertLogs("custom_components.addhon.client.transport.api", "ERROR"):
+            self.assertFalse(_run(_call(conn).send_command(app, "settings", {}, {})))
+        error = RuntimeError("hOn server error (status 500)")
+        with self.assertRaises(RuntimeError) as raised:
+            _run(_call(_RaisingConnection(error)).send_command(app, "settings", {}, {}))
+        self.assertIs(error, raised.exception)
 
 
 class CommandTimestampTest(unittest.TestCase):
@@ -1558,16 +1892,24 @@ class FetchCensusEnvelopeTest(unittest.TestCase):
 class _WasherAppliance:
     """The root-appliance surface HonCommand and HonApi.send_command read."""
 
-    def __init__(self, conn, appliance_type="WM", platform="HQD") -> None:
+    def __init__(self, conn, appliance_type="WM", platform="HQD", delay_type=None,
+                 brand="Haier") -> None:
         self.api = HonApi(conn)
         self.appliance_type = appliance_type
+        self.brand = brand
         self.mac_address = "AA:BB:CC:DD:EE:FF"
         self.options = {}
         self.zone = 0
         self.commands: dict = {}
         self.model_attributes = {} if platform is None else {"platform": platform}
+        if delay_type is not None:
+            self.model_attributes["delayType"] = delay_type
+        self.mirrored: dict | None = None
 
-    def sync_command_to_params(self, name) -> None:
+    def sync_payload_to_params(self, params) -> None:
+        self.mirrored = dict(params)
+
+    def sync_params_to_command(self, name) -> None:
         pass
 
 
@@ -1616,11 +1958,11 @@ class WasherStartBodyTest(unittest.TestCase):
 
     def _send(self, *, command="startProgram", appliance_type="WM", platform="HQD",
               category="PROGRAMS.WM_WD.HQD_COTTONS", favourite="", label=None,
-              **program):
+              delay_type=None, brand="Haier", **program):
         from custom_components.addhon.client.engine.commands import HonCommand
 
         conn = FakeConnection({"payload": {"resultCode": "0"}})
-        appliance = _WasherAppliance(conn, appliance_type, platform)
+        appliance = _WasherAppliance(conn, appliance_type, platform, delay_type, brand)
         cmd = HonCommand(command, _washer_program(**program), appliance,
                          category_name=category)
         cmd.favourite_name = favourite
@@ -1693,7 +2035,9 @@ class WasherStartBodyTest(unittest.TestCase):
     def test_a_delayed_washer_start_confirms_eco_delay_off(self) -> None:
         for kwargs in (
             dict(platform=None),
-            dict(platform="HQD"),
+            # An HQD model counting the delay to the start; to the end, see
+            # DelayCountedToTheEndTest.
+            dict(platform="HQD", delay_type="start"),
             dict(appliance_type="WD", platform=None),
         ):
             with self.subTest(**kwargs):
@@ -1785,6 +2129,117 @@ class WasherStartBodyTest(unittest.TestCase):
     def test_the_platform_matches_in_any_case(self) -> None:
         # As program_options.keep_fresh_hidden reads it.
         self.assertEqual("3", self._label(platform="hqd"))
+
+
+class DelayCountedToTheEndTest(unittest.TestCase):
+    """Issue #131: a washer that counts `delayTime` to the END of the cycle.
+
+    HQD, `delayType` other than 'start', brand other than Hoover: the app adds the
+    programme's duration to the chosen start and rounds to the half hour
+    (`getRightDelayTime`, apk2 decomp.txt:2646628). The duration here is the
+    catalogue's `remainingTime`, what the HQD engine falls back to without formulas.
+    """
+
+    LOGGER = "custom_components.addhon.client.engine.commands"
+    _send = WasherStartBodyTest._send
+
+    def test_the_delay_carries_the_programmes_duration(self) -> None:
+        for kwargs in (dict(delay_type="end"), dict(appliance_type="WD", delay_type="end")):
+            with self.subTest(**kwargs):
+                with self.assertLogs(self.LOGGER, level="INFO") as logs:
+                    data, cmd = self._send(delay="570", remaining="108", **kwargs)
+                # 570 + 108 = 678, rounded to 690: the cycle starts 12 minutes late.
+                self.assertEqual("690", str(data["parameters"]["delayTime"]))
+                self.assertEqual("0", data["ancillaryParameters"]["ecoDelayStart"])
+                self.assertIn(
+                    "570 min to the start + 108 min of programme -> delayTime 690",
+                    "\n".join(logs.output),
+                )
+                # The option keeps the minutes to the start the user chose.
+                self.assertEqual("570", str(cmd.parameters["delayTime"].value))
+
+    def test_the_mirror_gets_what_went_out(self) -> None:
+        conn = FakeConnection({"payload": {"resultCode": "0"}})
+        appliance = _WasherAppliance(conn, "WM", "HQD", "end")
+        cmd = self._command(appliance, delay="570", remaining="108")
+        self.assertTrue(_run(cmd.send()))
+        self.assertEqual("690", str(conn.calls[0][2]["json"]["parameters"]["delayTime"]))
+        self.assertEqual("690", str(appliance.mirrored["delayTime"]))
+
+    def test_a_payload_the_caller_keeps_stays_as_chosen(self) -> None:
+        # PR #132 review: `send_exact` gets a payload already bound to the command;
+        # converting it in place would convert it again on a resend (690 -> 810).
+        conn = FakeConnection({"payload": {"resultCode": "0"}})
+        appliance = _WasherAppliance(conn, "WM", "HQD", "end")
+        cmd = self._command(appliance, delay="570", remaining="108")
+        payload = cmd.canonical_exact_payload({"temp": "60", "delayTime": "570"})
+        for _ in range(2):
+            self.assertTrue(_run(cmd.send_exact(payload)))
+            self.assertEqual("570", payload["delayTime"])
+        for call in conn.calls:
+            self.assertEqual("690", str(call[2]["json"]["parameters"]["delayTime"]))
+
+    @staticmethod
+    def _command(appliance, **program):
+        from custom_components.addhon.client.engine.commands import HonCommand
+
+        return HonCommand("startProgram", _washer_program(**program), appliance,
+                          category_name="PROGRAMS.WM_WD.HQD_COTTONS")
+
+    def test_an_hqd_model_without_delay_type_counts_to_the_end(self) -> None:
+        # The app tests `delayType !== 'start'`.
+        data, _ = self._send(delay="570", remaining="108")
+        self.assertEqual("690", str(data["parameters"]["delayTime"]))
+
+    def test_without_a_duration_the_delay_goes_out_as_chosen(self) -> None:
+        with self.assertLogs(self.LOGGER, level="WARNING") as logs:
+            data, _ = self._send(delay="570", remaining=None, delay_type="end")
+        self.assertEqual("570", str(data["parameters"]["delayTime"]))
+        self.assertIn("no programme duration", "\n".join(logs.output))
+
+    def test_above_the_schemas_bound_the_delay_stops_at_1410(self) -> None:
+        with self.assertLogs(self.LOGGER, level="WARNING") as logs:
+            data, _ = self._send(delay="1350", remaining="108", delay_type="end")
+        self.assertEqual("1410", str(data["parameters"]["delayTime"]))
+        self.assertIn("will start early", "\n".join(logs.output))
+
+    def test_the_other_models_send_the_delay_as_chosen(self) -> None:
+        for kwargs in (
+            dict(delay_type="start"),
+            dict(delay_type="end", brand="Hoover"),
+            dict(platform=None, delay_type="end"),
+            dict(platform="CHG", delay_type="end"),
+        ):
+            with self.subTest(**kwargs):
+                data, _ = self._send(delay="570", remaining="108", **kwargs)
+                self.assertEqual("570", str(data["parameters"]["delayTime"]))
+
+    def test_no_delay_nothing_to_convert(self) -> None:
+        data, _ = self._send(delay="0", remaining="108", delay_type="end")
+        self.assertEqual("0", str(data["parameters"]["delayTime"]))
+        self.assertNotIn("ecoDelayStart", data["ancillaryParameters"])
+
+
+class RefreshAfterRejectionTest(unittest.TestCase):
+    """The MQTT transport reaches the connection's token recovery through the API."""
+
+    def test_the_generation_and_the_refresh_are_the_connection_s(self) -> None:
+        class Connection:
+            refresh_generation = 3
+
+            def __init__(self) -> None:
+                self.refreshed: list = []
+
+            async def refresh_after_rejection(self, gen_at_send) -> None:
+                self.refreshed.append(gen_at_send)
+                self.refresh_generation += 1
+
+        conn = Connection()
+        api = HonApi(conn)
+        self.assertEqual(3, api.refresh_generation)
+        _run(api.refresh_after_rejection(3))
+        self.assertEqual([3], conn.refreshed)
+        self.assertEqual(4, api.refresh_generation)
 
 
 if __name__ == "__main__":

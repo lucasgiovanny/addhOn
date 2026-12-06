@@ -18,13 +18,19 @@ false "sent".
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
-from copy import copy
+from collections.abc import Collection, Mapping
+from copy import copy, deepcopy
 from typing import Any, Optional, Union
 
 from .energy_label import actual_duration, ancillary_values
 from .energy_label import energy_label as label_for_duration
 from .exceptions import ApiError, NoAuthenticationException
+from .hqd_duration import (
+    DELAY_TIME_MAX,
+    delay_counts_to_end,
+    delay_to_send,
+    programme_duration,
+)
 from .parameter.base import HonParameter
 from .parameter.enum import HonParameterEnum
 from .parameter.fixed import HonParameterFixed
@@ -36,10 +42,21 @@ import logging
 
 _LOGGER = logging.getLogger(__name__)
 
-
-def _is_zero(value: object) -> bool:
-    """The app's `(value || '0') === '0'`: absent, empty or "0" all mean off."""
-    return value is None or str(value) in ("", "0")
+# The keys of a washer, washer-dryer or tumble-dryer start that the send path decides
+# afresh on every start (issue #133). After each start the history recovery writes the
+# parameters it read back into the parameters of the same name, so without this a
+# duration, a dry-mode flag or a category key from an earlier start would ride the next.
+# `dryTimeMM` only where its node offers no choice: an enum or a range is the timer of a
+# Haier dryer, which the user sets (see `_reset_computed_start_keys`).
+_COMPUTED_START_KEYS = ("remainingTimeMM", "dryTimeMM", "dryProgFlag", "prStr")
+# The platforms whose tumble dryers carry the estimated duration in a start, compared
+# exactly as the app does (apk2 decomp.txt:1362586-1362599): the raw attribute
+# `=== PlaftormWashing.HQD` (`getCommonCycleDurationSeries` @1366809-1366816) or
+# `=== PlaftormWashing.CHG`.
+_DURATION_PLATFORMS = ("HQD", "CHG")
+# The types whose `startProgram` carries the category's `programRules` back, as the
+# app's bodies do (issue #150): a washer-dryer and an air conditioner.
+_PROGRAM_RULES_ECHO_TYPES = ("WD", "AC")
 
 
 def _js_number(value: object) -> float:
@@ -65,6 +82,29 @@ def _whole_minutes(value: object) -> int:
         return int(float(str(value)))
     except (TypeError, ValueError, OverflowError):
         return 0
+
+
+def _schema_wire_value(parameter: HonParameter) -> str | None:
+    """The value the schema node prescribes, as the wire carries it; None for none.
+
+    `fixedValue`, then `defaultValue`, read off the raw node: `schema_value` gives the
+    same order, but an enum's reads back lower-cased (`clean_value`).
+    """
+    node = parameter.schema_node
+    for name in ("fixedValue", "defaultValue"):
+        declared = node.get(name)
+        if declared not in (None, ""):
+            return str(declared)
+    return None
+
+
+def _minutes_text(minutes: float) -> str:
+    """Minutes as text: 108, not 108.0; a fraction kept as it is.
+
+    For a log line, and for a dryer start's duration, which the app writes with
+    `asMinutes().toString()` (apk2 decomp.txt:1362638-1362668).
+    """
+    return str(int(minutes)) if float(minutes).is_integer() else str(minutes)
 
 
 class _CanonicalExactPayload(dict[str, str | float]):
@@ -100,6 +140,10 @@ class HonCommand:
         # and `mark_selected_explicitly`). Declared here rather than created on first
         # write so the state is explicit and `__copy__` can reset it.
         self._selected_explicitly = False
+        # Set only on the category the last history recovery chose, at load or when a
+        # cycle started elsewhere is followed (see `mark_recovered`); cleared on the
+        # others by the next recovery.
+        self._recovered_from_history = False
         # The name the user gave a favourite in the app; empty on a schema category.
         # Set by `HonCommandLoader._add_favourites` on its copy (see `favourite_name`).
         self._favourite_name = ""
@@ -107,6 +151,9 @@ class HonCommand:
         # see `remaining_times`). Kept aside, not instead: `_load_parameters` still files
         # its sub-nodes as before.
         self._remaining_times: Any = attributes.get("remainingTimes")
+        # The category's `ancillaryParameters` group exactly as the cloud sent it (issue
+        # #131, see `ancillary_group`), nodes without a typology included.
+        self._ancillary_group: Any = attributes.get("ancillaryParameters")
         attributes.pop("description", "")
         attributes.pop("protocolType", "")
         self._load_parameters(attributes)
@@ -134,6 +181,7 @@ class HonCommand:
         # invariant. Isolating it here matches what this method already does for
         # `_parameters`, the triggers and the rule sets.
         new._selected_explicitly = False
+        new._recovered_from_history = False
         # A shallow-copied parameter still SHARES its `_triggers` table with the base, and
         # every rule callback in it closes over THIS command -- so setting a value on the
         # copy would fire rules that mutate the base's parameters (the exact corruption the
@@ -188,6 +236,17 @@ class HonCommand:
         whole. A favourite is a `copy` of its category and shares it.
         """
         return self._remaining_times
+
+    @property
+    def ancillary_group(self) -> Any:
+        """The category's raw `ancillaryParameters` group, None when the catalog has none.
+
+        What the hOn app hands its HQD duration engine as the catalogue's ancillaries
+        (issue #131, `hqd_duration.programme_duration`). The parameters keep only the
+        nodes with a typology; a node without one is still part of this group, as
+        `suggestedLoadW` may be for the engine. A favourite shares its category's.
+        """
+        return self._ancillary_group
 
     @property
     def parameters(self) -> dict[str, HonParameter]:
@@ -253,71 +312,29 @@ class HonCommand:
             self._parameters[name] = HonParameterProgram(name, self, "custom")
 
     async def send(
-        self, only_mandatory: bool = False, *, program_label: str | None = None
+        self,
+        only_mandatory: bool = False,
+        *,
+        program_label: str | None = None,
+        chosen_options: Collection[str] = (),
     ) -> bool:
         """Send this command's parameters.
 
-        `program_label`: the programme's name in the user's language, which a washer
-        start carries as `prStr` (see `_program_label_to_send`). The catalog it comes
-        from lives in the Home Assistant layer, hence the argument.
+        `program_label`: the programme's name in the user's language, which a washer,
+        washer-dryer or tumble-dryer start carries as `attributes.prStr` (see
+        `_program_label_to_send`). The catalog it comes from lives in the Home
+        Assistant layer, hence the argument.
+
+        `chosen_options`: the parameters the user set in Home Assistant for this start,
+        which the engine must not take for leftovers (see `_restore_level_mode_dry_time`).
         """
         grouped_params = (
             self.mandatory_parameter_groups if only_mandatory else self.parameter_groups
         )
         params = grouped_params.get("parameters", {})
-        if "dryTime" in params and self._resolves_dry_time():
-            params["dryTime"] = self._dry_time_to_send(params)
-        return await self.send_parameters(params, program_label=program_label)
-
-    def _resolves_dry_time(self) -> bool:
-        """Whether this send carries the washer / washer-dryer `dryTime` rule.
-
-        Only a `startProgram` of a WM or WD: that is where the app's program screens
-        apply it (decomp.txt:4491766-4491914, skipped for DW), and a tumble dryer's
-        drying time is a different setting. Everything else sends `dryTime` untouched.
-        """
-        appliance_type = getattr(self._appliance, "appliance_type", "")
-        return self._name == "startProgram" and appliance_type in ("WM", "WD")
-
-    def _dry_time_to_send(self, params: Mapping[str, str | float]) -> str | float:
-        """`dryTime` as the app's classic program screen sends it. Issue #99.
-
-        On a washer-dryer `dryTime` 1..4 is 30/60/90/120 minutes of TIMED drying
-        (decomp.txt:1757888, `dryTime-1` = `drying-30`), and a dry level and a drying
-        time are two modes of the same drawer. The classic screen
-        (`ProgramCycleDetailsView`, decomp.txt:4491800-4491856) settles it once:
-
-            dryLevel != '0' and programType != 'D'  ->  dryTime = '0'  (the level wins)
-            otherwise                               ->  dryTime = its value, or '0'
-
-        A missing dryLevel counts as '0' (`dryLevel || '0'` there), and programType is
-        matched on its raw value as the app does: an enum reads back lower-cased
-        (`clean_value`), so `value` would never equal 'D'. "Its value" is what
-        the program or a write gave it; a range the schema left without a default has
-        none, only the `min` this engine invents for reads, so it goes as '0'.
-
-        This is the screen whose payload the reporter's own app history shows
-        (`dryLevel=1`, `dryTime=0`, `energyLabel=1`), and "0" is the only value proven
-        on his appliance (BHA6SD696M6DB980). What we sent before, and why it failed:
-        the range's `min`, 1, turned the Eco 40-60 wash-and-dry into wash + 30 minutes
-        by the clock (5.22.1); null got an HTTP 500 from the cloud (5.26.0-beta4) --
-        and no path of the app ever sends null. Analysis:
-        apk/analysis/wm-wd-send-pipeline.md and
-        apk/analysis/issue98-99-program-options-and-wd-dry.md sections 11-12.
-
-        IF DRYING PROGRAMS MISBEHAVE AFTER THIS, the app's other screen is the fallback:
-        `NewProgramCycleDetails` drops an unset `dryTime` from the body altogether
-        (`_normalize`, decomp.txt:2676915-2676974) instead of sending '0'.
-        """
-        program_type = self._parameters.get("programType")
-        if not _is_zero(params.get("dryLevel")) and (
-            program_type is None or program_type.intern_value != "D"
-        ):
-            return "0"
-        dry_time = self._parameters.get("dryTime")
-        if isinstance(dry_time, HonParameterRange) and dry_time.is_unset:
-            return "0"
-        return params["dryTime"]
+        return await self.send_parameters(
+            params, program_label=program_label, chosen_options=chosen_options
+        )
 
     def _is_washer_start(self) -> bool:
         """A `startProgram` of a washer (WM) or washer-dryer (WD). Issue #112.
@@ -329,9 +346,47 @@ class HonCommand:
         appliance_type = getattr(self._appliance, "appliance_type", "")
         return self._name == "startProgram" and appliance_type in ("WM", "WD")
 
-    def _program_label_to_send(self, program_label: str | None) -> str:
-        """`attributes.prStr` of a washer start, as the app names the programme.
+    def _is_laundry_start(self) -> bool:
+        """A `startProgram` of a washer, washer-dryer or tumble dryer. Issue #133.
 
+        The starts this integration shapes as the app's new programme screen does
+        (`usePrepareSendCommand`, apk2 decomp.txt:2632069; see `_send_parameters`).
+        Every other command and type goes out exactly as before.
+        """
+        appliance_type = getattr(self._appliance, "appliance_type", "")
+        return self._name == "startProgram" and appliance_type in ("WM", "WD", "TD")
+
+    def _is_washer_resume(self) -> bool:
+        """A `resumeProgram` of a washer (WM) or washer-dryer (WD)."""
+        appliance_type = getattr(self._appliance, "appliance_type", "")
+        return self._name == "resumeProgram" and appliance_type in ("WM", "WD")
+
+    def _night_wash_on(self) -> bool:
+        """The shadow's `nightWashStatus` reads '1', compared as the app compares it."""
+        attributes = getattr(self._appliance, "attributes", None)
+        shadow = attributes.get("parameters") if isinstance(attributes, Mapping) else None
+        if not isinstance(shadow, Mapping):
+            return False
+        status = shadow.get("nightWashStatus")
+        return status is not None and str(status) == "1"
+
+    def _drop_unarmed_restart(self, params: dict[str, str | float]) -> None:
+        """A washer resume carries `restartGN` only after a night wash, as the app's.
+
+        `getWmWdSendCommandPayload` (apk2 decomp.txt:1361985-1362041) sends a resume as
+        `{pause: 0}` and adds `restartGN: '1'` only when the shadow's `nightWashStatus`
+        is '1' and the category declares `restartGN`. The fixed node otherwise rode
+        every resume. On a Hoover HW 411AMC a resume with `restartGN` did not resume
+        and one with `pause` alone did (hon-revived issue #28, compared in
+        apk2/analysis/repo-esterni-2026-11-27/B-hon-revived.md 5a).
+        """
+        if self._is_washer_resume() and not self._night_wash_on():
+            params.pop("restartGN", None)
+
+    def _program_label_to_send(self, program_label: str | None) -> str:
+        """`attributes.prStr` of a laundry start, as the app names the programme.
+
+        A washer, washer-dryer or tumble-dryer start (`_is_laundry_start`, issue #133).
         The app sends `translate(key)` with the key itself as the fallback (issue
         #112, apk/analysis/issue112-wm-hqd-program-options.md section 7.4): the
         catalog label in the user's language, else the raw category key such as
@@ -340,14 +395,21 @@ class HonCommand:
         """
         return self._favourite_name or program_label or self._category_name
 
-    def _is_hqd(self) -> bool:
-        """True on the HQD platform (`platform` in the model attributes, any case).
-
-        Matched as `program_options.keep_fresh_hidden` matches it.
-        """
+    def _raw_platform(self) -> Any:
+        """The model's `platform` attribute as the cloud gave it, None when it has none."""
         model = getattr(self._appliance, "model_attributes", None)
-        platform = model.get("platform") if isinstance(model, Mapping) else None
-        return str(platform or "").upper() == "HQD"
+        return model.get("platform") if isinstance(model, Mapping) else None
+
+    def _platform(self) -> str:
+        """The model's `platform` attribute upper-cased, "" when the model has none.
+
+        Matched in any case, as `program_options.keep_fresh_hidden` matches it.
+        """
+        return str(self._raw_platform() or "").upper()
+
+    def _is_hqd(self) -> bool:
+        """True on the HQD platform (`platform` in the model attributes, any case)."""
+        return self._platform() == "HQD"
 
     def _energy_label(self, params: Mapping[str, str | float]) -> str:
         """`energyLabel` as the app computes it for a washer start. Issue #112.
@@ -437,12 +499,240 @@ class HonCommand:
         )
         return str(label) if label else None
 
-    async def send_specific(self, param_names: list[str]) -> bool:
-        params: dict[str, str | float] = {}
-        for key, parameter in self._parameters.items():
-            if key in param_names or parameter.mandatory:
-                params[key] = parameter.value
-        return await self.send_parameters(params)
+    def _delay_to_end(
+        self, params: dict[str, str | float], ancillary: Mapping[str, str | float]
+    ) -> None:
+        """Turn a delayed start into the delay to the END this washer counts. Issue #131.
+
+        With `delayType: end` the appliance finishes `delayTime` minutes from now, so the
+        app adds the programme's duration to the start the user picks and rounds to the
+        half hour (`getRightDelayTime` @2646628, apk2/analysis/issue131-wm-delay/).
+        `number.opt_delay_time` keeps meaning minutes to the start. Decisions of
+        2026-10-16: without a duration the delay goes out unchanged, as the app's
+        (D6); above 1410 it stops at 1410 (D7); each conversion is logged at INFO (H3).
+        """
+        chosen = _whole_minutes(params.get("delayTime"))
+        duration = programme_duration(self._appliance, self, params, ancillary)
+        if duration is None:
+            _LOGGER.warning(
+                "Delayed start of %s: no programme duration, delayTime %s sent as chosen;"
+                " this appliance counts it to the end of the cycle, which will start earlier",
+                self._category_name,
+                chosen,
+            )
+            return
+        sent, capped = delay_to_send(chosen, duration)
+        if capped:
+            _LOGGER.warning(
+                "Delayed start of %s: %s min to the start + %s min of programme is above"
+                " %s, delayTime %s sent; the cycle will start early",
+                self._category_name,
+                chosen,
+                _minutes_text(duration),
+                DELAY_TIME_MAX,
+                sent,
+            )
+        _LOGGER.info(
+            "Delayed start of %s: %s min to the start + %s min of programme -> delayTime %s",
+            self._category_name,
+            chosen,
+            _minutes_text(duration),
+            sent,
+        )
+        params["delayTime"] = str(sent) if isinstance(params.get("delayTime"), str) else float(sent)
+
+    def _reset_computed_start_keys(self, params: dict[str, str | float]) -> None:
+        """Put the keys a laundry start computes back to the schema's value, or drop them.
+
+        Issue #133. After every start, ours included, the history recovery writes each
+        parameter of the last start into the parameter of the same name, and a write
+        sticks until the programme is picked again. A `remainingTimeMM` of 136 read back
+        that way would stop the dryer's duration lookup at its fourth step
+        (apk2 decomp.txt:1365518-1365522) and go out again at any other level; a
+        `dryProgFlag "1"` would ride a start the dry-mode rule leaves alone; a `prStr`
+        from before this release would bring the category key back once. So each of
+        `_COMPUTED_START_KEYS` goes out as its schema node prescribes it, whatever a
+        write, a rule or the recovery left in it, or not at all; the duration and the
+        dry-mode rule then decide them from scratch.
+
+        Except a `dryTimeMM` whose node offers a choice (owner's decision of 2026-10-18).
+        On the Haier HQD dryers it is the timer the user sets, an enum such as
+        HQD_TIMER's 30..150 (16 or 17 programmes per catalog in hon-test-data). It holds
+        the schema's default unless a favourite saved the user's own value: no control
+        of this integration writes it, and the history recovery leaves it alone, since a
+        dryer's start carries the duration there and not the timer
+        (`command_loader._NOT_RECOVERED`). The app computes the duration from that
+        value. An enum or a range keeps what it holds, written or default (an unwritten
+        one without a default still leaves with `_drop_unset_start_keys`), and
+        `_add_dryer_duration` computes from it; a fixed node, or one that is not a
+        parameter, is reset as the other keys are.
+        """
+        for key in _COMPUTED_START_KEYS:
+            if key not in params:
+                continue
+            parameter = self._parameters.get(key)
+            if parameter is None or parameter.group != "parameters":
+                del params[key]
+            elif key == "dryTimeMM" and isinstance(
+                parameter, (HonParameterEnum, HonParameterRange)
+            ):
+                continue
+            elif (value := _schema_wire_value(parameter)) is not None:
+                params[key] = value
+            else:
+                del params[key]
+
+    def _drop_unset_start_keys(self, params: dict[str, str | float]) -> None:
+        """Leave out of a laundry start every parameter that has no value. Issue #133.
+
+        The app's new screen passes the parameters through `_normalize`
+        (apk2 decomp.txt:2632008-2632067, called @2632296-2632304), which drops every
+        key whose value is null or ''. Here a parameter whose schema prescribes no
+        value, and that nothing wrote, still carries one this engine invented so reads
+        never come back empty (a range's min, a fixed or enum "0"); `is_unset` tells it
+        apart, and it stays out as the app's empty value does. In the laundry catalogs
+        of hon-test-data that is only ever an unset `dryTime` on a washer-dryer (161
+        programmes, a range without default, as on the washer-dryer of issue #99); the
+        computed keys without a value, such as a `prStr` without `fixedValue`, have
+        already left with `_reset_computed_start_keys`. Only the `parameters` group
+        counts, which leaves out the `program` view (group "custom").
+        """
+        for key in list(params):
+            parameter = self._parameters.get(key)
+            if (
+                parameter is not None
+                and parameter.group == "parameters"
+                and parameter.is_unset
+            ):
+                del params[key]
+
+    def _add_dryer_duration(
+        self, params: dict[str, str | float], ancillary: Mapping[str, str | float]
+    ) -> None:
+        """Send a tumble dryer's estimated duration, as the app's builder does. Issue #133.
+
+        `getWmWdSendCommandPayload` (apk2 decomp.txt:1362586-1362668): on an HQD or CHG
+        model, for a TD with a duration and `Number(dryLevel) > 0 || Number(dryTime) > 0`,
+        `remainingTimeMM` and `dryTimeMM` both carry the minutes. The duration is the
+        one the app shows (`useCurrentCycleDuration`, @2632174-2632177), computed by
+        `programme_duration` on the parameters as they are before the dry-mode rule.
+        No duration, no key: the catalog's own `dryTimeMM` stays in the ancillaries.
+        The platform is matched exactly, as the app's `===` does (see
+        `_DURATION_PLATFORMS`): a lower-case "hqd" is not HQD there.
+        """
+        if (
+            getattr(self._appliance, "appliance_type", "") != "TD"
+            or self._raw_platform() not in _DURATION_PLATFORMS
+            or not (
+                _js_number(params.get("dryLevel")) > 0
+                or _js_number(params.get("dryTime")) > 0
+            )
+        ):
+            return
+        minutes = programme_duration(self._appliance, self, params, ancillary)
+        if minutes is not None:
+            params["remainingTimeMM"] = params["dryTimeMM"] = _minutes_text(minutes)
+
+    def _restore_level_mode_dry_time(
+        self, params: dict[str, str | float], chosen_options: Collection[str] = ()
+    ) -> None:
+        """Put back the drying time a level-mode start turned into "0". Issue #133.
+
+        The dry-mode rule (`_apply_dry_mode`) sends a level plus a time as `dryTime "0"`
+        and `dryProgFlag "1"`. Where the catalog's `dryTime` accepts 0 (57 programmes of
+        the Haier washer-dryer wd_1889 in hon-test-data, a range 0..7 with default 1;
+        a fixed node, which takes any write, such as td_144's CARE_30), the history
+        recovery writes that "0" back, and so does a favourite saved in level mode: the
+        next start then finds no time, the rule does not fire, and
+        `_reset_computed_start_keys` has put `dryProgFlag` back to the schema's "0".
+        With a dry level set, an outgoing `dryTime` of 0 and a schema `dryTime` above 0,
+        the "0" comes from such a write, so it goes back to the schema's value and the
+        rule fires as on the first start (owner's decision of 2026-10-18). Called by
+        `_apply_dry_mode` past its drying-only gate: where the rule never fires, a written
+        0 stays as it is.
+
+        Unless the user set it in Home Assistant for this start (`chosen_options`, issue
+        #142): the dryer's drying-time select buffers `dryTime "0"` when a level is picked
+        after a time, as the app's drying page does (`checkAndApplyDryingRules`, apk2
+        decomp.txt:2638175), and the app then sends the level with that "0" and no flag.
+        """
+        if "dryTime" in chosen_options:
+            return
+        if not (
+            _js_number(params.get("dryLevel")) > 0
+            and "dryTime" in params
+            and _js_number(params["dryTime"]) == 0
+        ):
+            return
+        parameter = self._parameters.get("dryTime")
+        if parameter is None or parameter.group != "parameters":
+            return
+        schema = _schema_wire_value(parameter)
+        if schema is not None and _js_number(schema) > 0:
+            params["dryTime"] = schema
+
+    def _apply_dry_mode(
+        self, params: dict[str, str | float], chosen_options: Collection[str] = ()
+    ) -> None:
+        """A dry level and a drying time together become the app's level mode. Issue #133.
+
+        `checkDryAndAutodoseOptions` (apk2 decomp.txt:1363771-1363818): when
+        `Number(dryTime) > 0 && Number(dryLevel) > 0`, `dryTime` goes as '0' and
+        `dryProgFlag` as '1'. The new screen runs it after the builder, unless the
+        category's `programType` is 'D' (@2632516-2632523), so a drying-only programme
+        keeps both. programType is matched on its raw value, as the app reads
+        `fixedValue`: an enum reads back lower-cased (`clean_value`), so `value` would
+        never equal 'D'. A level-mode start's `dryTime "0"` that came back through a
+        write is undone first (`_restore_level_mode_dry_time`), so the rule fires again.
+
+        On a tumble dryer the function's tail is kept too (issue #142, owner's decision
+        of 2026-11-02): with `anticrease` above 0 it rebuilds the parameters from the
+        ones it was given plus `bestIroning '0'`, otherwise with `bestIroning` above 0
+        from those plus `anticrease '0'` (@1363819-1363870), so the level-mode rewrite
+        is lost and the level leaves with the drying time it had. On the HLE
+        H9A3TE-80/N of the issue the app's start went out that way and the machine dried
+        to the level. Washers and washer-dryers keep the rewrite: on the washer-dryer of
+        issue #99 a time beside a level added a timed drying.
+        """
+        program_type = self._parameters.get("programType")
+        if program_type is not None and program_type.intern_value == "D":
+            return
+        self._restore_level_mode_dry_time(params, chosen_options)
+        if getattr(self._appliance, "appliance_type", "") == "TD":
+            if _js_number(params.get("anticrease")) > 0:
+                params["bestIroning"] = "0"
+                return
+            if _js_number(params.get("bestIroning")) > 0:
+                params["anticrease"] = "0"
+                return
+        if _js_number(params.get("dryTime")) > 0 and _js_number(params.get("dryLevel")) > 0:
+            params["dryTime"] = "0"
+            params["dryProgFlag"] = "1"
+
+    def _apply_hqd_dry_flag(self, params: dict[str, str | float]) -> None:
+        """`dryProgFlag` follows the drying on an HQD washer-dryer, as the Haier screen.
+
+        `checkWashParameters` (apk2 decomp.txt:4870836), run by the start of the app's
+        screen for HQD Haier appliances (@4862712): drying on puts `dryProgFlag '1'`
+        (@4870946-4870966), drying off `'0'` (@4870888-4870900). Here drying is on when
+        the body leaves with a dry level or a drying time above 0. The schema's default
+        '0' otherwise rode a start with a level and no time, and on an HQD washer-dryer
+        (HWD80-B14959U1-S, hon-revived issue #106) that start washed only; with '1' it
+        washed and dried. The HQD duration already counts the drying
+        (`hqd_duration.programme_duration`). Only where the category declares a
+        settable flag: a fixed one (the drying-only programmes' '1') stays, and the CHG
+        washer-dryers, whose schemas carry no flag, are unchanged
+        (apk2/analysis/repo-esterni-2026-11-27/F-dryprogflag-wd.md).
+        """
+        if getattr(self._appliance, "appliance_type", "") != "WD" or not self._is_hqd():
+            return
+        node = self._parameters.get("dryProgFlag")
+        if node is None or node.group != "parameters" or isinstance(node, HonParameterFixed):
+            return
+        drying = (
+            _js_number(params.get("dryLevel")) > 0 or _js_number(params.get("dryTime")) > 0
+        )
+        params["dryProgFlag"] = "1" if drying else "0"
 
     async def _send_parameters(
         self,
@@ -454,11 +744,25 @@ class HonCommand:
         energy_label: bool = True,
         ancillary_params: Mapping[str, str | float] | None = None,
         program_label: str | None = None,
+        chosen_options: Collection[str] = (),
     ) -> bool:
         """Transmit `params`; `program_name` overrides the category on the wire.
 
-        `program_label` is the translated programme name for a washer start's
-        `prStr` (see `_program_label_to_send`); ignored by every other send.
+        A washer, washer-dryer or tumble-dryer start (`_is_laundry_start`) goes out
+        as the app's new programme screen sends it (issue #133, `usePrepareSendCommand`
+        apk2 decomp.txt:2632069): `_normalize`, then the builder, then
+        `checkDryAndAutodoseOptions` (@2632296-2632304, @2632501, @2632516-2632523).
+        Here: keys we compute reset (`_reset_computed_start_keys`), keys without a
+        value dropped (`_drop_unset_start_keys`), the washer label and delay as before,
+        a dryer's energyLabel '0' and duration (`_add_dryer_duration`), the dry-mode
+        rule last (`_apply_dry_mode`). Every other body is unchanged.
+
+        `program_label` is the translated programme name for a washer, washer-dryer
+        or tumble-dryer start's `attributes.prStr` (see `_program_label_to_send`);
+        ignored by every other send.
+
+        `chosen_options` names the parameters the user set in Home Assistant for this
+        start; the dry-mode rule keeps a "0" among them (`_apply_dry_mode`).
 
         `ancillary_params` None (the default) sends this command's own
         `ancillary_parameters()`, as always; a mapping, even an empty one, is sent
@@ -480,11 +784,24 @@ class HonCommand:
         that can set its `onOffStatus`. Every other caller passes nothing and is
         unaffected.
         """
-        if not (
+        laundry_start = self._is_laundry_start()
+        if laundry_start:
+            # Issue #133: reshaped on an own copy, even of a payload already
+            # canonical, so a caller that keeps it (the dispatcher's `send_exact`)
+            # keeps what it handed in. First what `_normalize` does (apk2
+            # decomp.txt:2632296-2632304), then the keys we compute start from nothing.
+            params = self.canonical_exact_payload(params)
+            self._reset_computed_start_keys(params)
+            self._drop_unset_start_keys(params)
+        elif not (
             isinstance(params, _CanonicalExactPayload)
             and params.command is self
         ):
             params = self.canonical_exact_payload(params)
+        if "restartGN" in params and self._is_washer_resume():
+            # On a copy, as the delay below: a payload the caller keeps stays whole.
+            params = self.canonical_exact_payload(params)
+            self._drop_unarmed_restart(params)
         ancillary = (
             self.ancillary_parameters()
             if ancillary_params is None
@@ -505,13 +822,34 @@ class HonCommand:
                 wire_energy_label = label
                 ancillary["energyLabel"] = label
         if self._is_washer_start() and _whole_minutes(params.get("delayTime")) > 0:
+            if delay_counts_to_end(self._appliance):
+                # Converted on a copy (PR #132 review): a payload the caller keeps,
+                # as `send_exact` receives one, stays at the minutes to the start; the
+                # copy goes on the wire and to the mirror below, as what went out.
+                params = self.canonical_exact_payload(params)
+                self._delay_to_end(params, ancillary)
             # Issue #112: the app confirms every delayed washer start with
             # ecoDelayStart '0' (seen in each delayed command of the reporters'
             # histories); '1' belongs to its Eco Delay configuration, which we lack.
             ancillary["ecoDelayStart"] = "0"
-        # Only a washer start names its programme; every other body keeps its shape.
+        if self._is_washer_start():
+            self._add_stain_key(params, ancillary)
+        if laundry_start:
+            # Issue #133, the rest of the app's order: the builder (call @2632501)
+            # has seen the cleaned parameters above, for the label and the delay; it
+            # sends a dryer's energyLabel as '0', in the ancillaries too, whatever the
+            # catalog holds (@1362546, @1363028), and adds its duration; the dry-mode
+            # rule comes last (@2632516-2632523). A send without the label leaves
+            # the ancillaries as they were, as the washer branches above do.
+            if energy_label and getattr(self._appliance, "appliance_type", "") == "TD":
+                ancillary["energyLabel"] = "0"
+            self._add_dryer_duration(params, ancillary)
+            self._apply_dry_mode(params, chosen_options)
+            self._apply_hqd_dry_flag(params)
+        # Only a washer, washer-dryer or dryer start names its programme; every other
+        # body keeps its shape.
         extra: dict[str, str] = {}
-        if self._is_washer_start() and (
+        if self._is_laundry_start() and (
             label := self._program_label_to_send(program_label)
         ):
             extra["program_label"] = label
@@ -528,16 +866,41 @@ class HonCommand:
         if not result:
             _LOGGER.error("Command rejected by cloud: %s", self._name)
             raise ApiError("Can't send command")
-        # Optimistic shadow mirror only AFTER the cloud accepted. It used to run before
-        # the call, so a REJECTED command still showed as applied for the shield window
-        # (10s) plus the poll interval -- the write looked successful, then "reverted by
-        # itself" a minute later. The payload is built before this either way, so the
-        # transmitted values are unaffected.
+        # The optimistic shadow mirror only AFTER the cloud accepted, as the sparse
+        # dispatcher already does (command_dispatch.py). Run before the call, a refused
+        # or failed command still showed as applied for the shield window plus a poll,
+        # then "reverted by itself". The payload is built above either way, so what is
+        # transmitted does not change (decision F2 of 2026-10-06).
+        # The mirror copies `params`, what went out, not the command: a push landing
+        # during the await resyncs `settings` from the old shadow, and mirroring the
+        # command then shielded those old values (PR #121 review). The `settings`
+        # command, the only one a push rewrites, is then realigned to the shadow.
         if sync_shadow:
-            self.appliance.sync_command_to_params(self.name)
+            self.appliance.sync_payload_to_params(params)
+            if self._name == "settings":
+                self.appliance.sync_params_to_command("settings")
         return result
 
-    def ancillary_parameters(self) -> dict[str, str | float]:
+    def _add_stain_key(self, params: Mapping, ancillary: dict) -> None:
+        """`stainTypeKey: "1"` beside a stain, as the app's Haier flow sends it (issue
+        #138): choosing a stain writes the flag to `ancillaryParameters.stainTypeKey`
+        and the code to `parameters.stainType` (apk2 decomp.txt @4910616-4910618).
+
+        Only when the `stainType` sent is a number other than 0 and the category files
+        a `stainTypeKey` node among its ancillaries (an enum of stain names with no
+        default, so `ancillary_parameters` leaves it out); any other body is unchanged.
+        """
+        node = self._parameters.get("stainTypeKey")
+        if node is None or node.group != "ancillaryParameters":
+            return
+        try:
+            code = float(params.get("stainType"))
+        except (TypeError, ValueError):
+            return
+        if math.isfinite(code) and code != 0:
+            ancillary["stainTypeKey"] = "1"
+
+    def ancillary_parameters(self) -> dict[str, Any]:
         """This command's `ancillaryParameters` as they go on the wire.
 
         Built from the parameters rather than from `parameter_groups`, which has
@@ -548,32 +911,69 @@ class HonCommand:
         outside its own enumValues, into the slot the app reads the louvre position
         sequence from. See `HonParameter.declares_value`.
 
-        programRules is dropped deliberately, NOT for parity: the app does send it
-        back on an AC startProgram. It is the constraint set the cloud handed us, we
-        have already applied it locally, and echoing it risks re-pinning parameters
-        the user has since moved.
+        programRules goes back only on the `startProgram` of a washer-dryer or an air
+        conditioner, as the app sends it there (issue #150): the category's rule tree,
+        the node's `fixedValue`, as an object. The app's bodies carry it on the WD
+        starts of the #150 diagnostics (Eco 40-60, Denim) and on AC starts. The cloud
+        does not apply a rule echoed this way: on a live AC (Clima bar, 2026-11-26)
+        a start with ecoMode 1, tempSel 23 and the IOT_COOL rule pinning 26 kept 23
+        (apk2/analysis/issue150-programrules-ac-mik.md). On a washer-dryer that is
+        still to be confirmed with a drying start, so if one reports a wash-and-dry
+        programme starting wash-only, this rule tree (`dryLevel <- dryOption==0 ->
+        "0"`, with dryOption "0" on every W+D programme) is the first suspect: the
+        body in the diagnostics' command history shows whether it rode along. Every
+        other command and type still drops it: the constraint set the cloud handed
+        us is applied locally, and no app body says it travels there.
         """
-        return {
-            name: parameter.intern_value
-            for name, parameter in self._parameters.items()
-            if parameter.group == "ancillaryParameters"
-            and name != "programRules"
-            and parameter.declares_value
-        }
+        ancillary: dict[str, Any] = {}
+        for name, parameter in self._parameters.items():
+            if parameter.group != "ancillaryParameters" or not parameter.declares_value:
+                continue
+            if name == "programRules":
+                if self._echoes_program_rules() and isinstance(parameter.value, Mapping):
+                    # Wash-and-dry starts carry it too (PR #154 review): the app's
+                    # `mapAncillaries` copies programRules into every start, whatever the
+                    # dry level (apk2 decomp.txt:1055787-1055798), and a live AC kept the
+                    # value its echoed rule pins (2026-11-26). A WD drying start with
+                    # the rule is still to be seen on beta3 (issue #150).
+                    ancillary[name] = deepcopy(dict(parameter.value))  # the tree, a copy
+                continue
+            ancillary[name] = parameter.intern_value
+        return ancillary
+
+    def _echoes_program_rules(self) -> bool:
+        """A start whose body carries `programRules` back, as the app's does (#150)."""
+        appliance_type = getattr(self._appliance, "appliance_type", "")
+        return self._name == "startProgram" and appliance_type in _PROGRAM_RULES_ECHO_TYPES
 
     async def send_parameters(
-        self, params: dict[str, str | float], *, program_label: str | None = None
+        self,
+        params: dict[str, str | float],
+        *,
+        program_label: str | None = None,
+        chosen_options: Collection[str] = (),
     ) -> bool:
         return await self._send_parameters(
-            params, sync_shadow=True, program_label=program_label
+            params,
+            sync_shadow=True,
+            program_label=program_label,
+            chosen_options=chosen_options,
         )
 
     def canonical_exact_payload(
         self,
         params: Mapping[str, str | float],
     ) -> dict[str, str | float]:
+        """`params` as this command's own payload, `prStr` set to the category key.
+
+        The rewrite comes from pyhOn (v2.7.0, `678d0a1`) and stays for every body but a
+        laundry start's (issue #133): the app's new screen sends a `prStr` the
+        schema gives a value as that value and drops one without (`_normalize`, apk2
+        decomp.txt:2632008-2632067), as `_reset_computed_start_keys` and
+        `_drop_unset_start_keys` do.
+        """
         payload = _CanonicalExactPayload(self, params)
-        if "prStr" in payload:
+        if "prStr" in payload and not self._is_laundry_start():
             payload["prStr"] = self._category_name.upper()
         return payload
 
@@ -632,6 +1032,21 @@ class HonCommand:
         """True if this category was chosen, rather than left active by default."""
         return self._selected_explicitly
 
+    def mark_recovered(self, recovered: bool = True) -> None:
+        """Flag this category as the one the last history recovery chose.
+
+        `/history` named it as the programme the appliance was last started with, so
+        `HonParameterProgram.name_for_code` trusts it even when the shadow reports a
+        prPosition the catalog does not declare (issue #112, decision D5: the
+        dishwasher's shadow disagrees with its catalog in 2 dumps out of 2).
+        """
+        self._recovered_from_history = recovered
+
+    @property
+    def recovered_from_history(self) -> bool:
+        """True on the category the last history recovery chose."""
+        return self._recovered_from_history
+
     @property
     def setting_keys(self) -> list[str]:
         return list(
@@ -670,6 +1085,24 @@ class HonCommand:
         for ruleset in self._rules:
             targets |= ruleset.rule_targets
         return targets
+
+    def rule_fixed_value(self, trigger_key: str, trigger_value: str, param_key: str) -> str | None:
+        """The `fixedValue` a rule of this command writes into ``param_key`` when
+        ``trigger_key`` takes ``trigger_value``, or None.
+
+        Only the plain rules: one with extra conditions holds only alongside other
+        values, which a caller asking about one trigger cannot know (issue #142).
+        """
+        for ruleset in self._rules:
+            for rule in ruleset.rules.get(trigger_key, ()):
+                if rule.extras or rule.param_key != param_key:
+                    continue
+                if str(rule.trigger_value) != str(trigger_value):
+                    continue
+                value = rule.param_data.get("fixedValue")
+                if value not in (None, ""):
+                    return str(value)
+        return None
 
     @property
     def favourite_name(self) -> str:

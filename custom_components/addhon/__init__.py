@@ -6,6 +6,7 @@ import logging
 import re
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 from typing import NoReturn
 
 from homeassistant.config_entries import ConfigEntry
@@ -29,6 +30,7 @@ except ImportError:  # pragma: no cover - only under the test stub
         return func
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from .client.transport.values import AUTH_BACKEND_SALESFORCE
 from .const import (
     ACCOUNT_DEVICE_SUFFIX,
     APPLIANCE_FR,
@@ -40,10 +42,12 @@ from .const import (
     APPLIANCE_TD,
     APPLIANCE_WH,
     ATTR_LEVEL,
+    CONF_AUTH_BACKEND,
     CONF_ENABLE_DEBUG,
     CONF_ENABLE_EXPERIMENTAL,
     CONF_ENABLE_MQTT_DEBUG,
     DOMAIN,
+    INVENTORY_ISSUE_PREFIX,
     PLATFORMS,
     SCAN_INTERVAL,
     ATTR_COMMAND,
@@ -67,6 +71,7 @@ from .logging_utils import (
     silence_mqtt_noise,
 )
 from .debug_utils import redact_id, redact_mac
+from .laundry_centre import live_unit_device_ids, register_parent_devices
 from . import program_labels
 
 _LOGGER = logging.getLogger(__name__)
@@ -684,7 +689,9 @@ def _setup_failure_record(client) -> dict:
 
 
 @callback
-def _persist_refresh_token(hass: HomeAssistant, entry: ConfigEntry, hon_client) -> None:
+def _persist_refresh_token(
+    hass: HomeAssistant, entry: ConfigEntry, hon_client, token: str | None = None
+) -> None:
     """Copy a rotated refresh token into entry.data, once, only on a real change.
 
     Single source of truth for the write rule, used by BOTH the initial setup and the
@@ -692,14 +699,34 @@ def _persist_refresh_token(hass: HomeAssistant, entry: ConfigEntry, hon_client) 
     background `_async_reauth()`) still reaches `entry.data` and survives a restart -- not
     just the first login. The non-empty AND changed guard reads `entry.data` live each
     call, so it never wipes a good token and never writes on an unchanged poll (no entry
-    churn). HA-loop only (`@callback`). NEVER logs the token value."""
-    new_token = hon_client.refresh_token
+    churn). HA-loop only (`@callback`). NEVER logs the token value.
+
+    `token` overrides the live one: a failed setup passes the client's seed, since the
+    session that renewed the token is closed by then (C1-1)."""
+    new_token = hon_client.refresh_token if token is None else token
     stored = entry.data.get("refresh_token", "")
     if new_token and new_token != stored:
         _LOGGER.debug("Persisting rotated refresh token")
         hass.config_entries.async_update_entry(
             entry, data={**entry.data, "refresh_token": new_token}
         )
+
+
+@callback
+def _persist_refresh_token_after_failure(
+    hass: HomeAssistant, entry: ConfigEntry, hon_client
+) -> None:
+    """Keep a token renewed by a setup that then failed (owner's decision of
+    2026-12-01, C1-1): saved only after a successful setup or poll before, so a renewal
+    that rotated the token was lost with the failure and the next attempt started from
+    a consumed one. Only on a real change, as `_persist_refresh_token`. Never raises:
+    the setup's own error is what must reach Home Assistant."""
+    try:
+        _persist_refresh_token(
+            hass, entry, hon_client, getattr(hon_client, "refresh_token_seed", "") or ""
+        )
+    except Exception:  # noqa: BLE001 - the setup error comes first
+        _LOGGER.debug("Setup debug: could not keep the refresh token", exc_info=True)
 
 
 def _raise_setup_error(err: Exception) -> NoReturn:
@@ -1109,6 +1136,73 @@ def _raise_ref_program_repair(hass: HomeAssistant, entry: ConfigEntry) -> None:
         _LOGGER.debug("Setup debug: could not raise the ref_program repair", exc_info=True)
 
 
+# How often the account's appliance list is read again for the inventory notice (owner's
+# decision of 2026-11-27): one request every six hours.
+INVENTORY_CHECK_INTERVAL = timedelta(hours=6)
+
+
+def _start_inventory_watch(hass: HomeAssistant, entry: ConfigEntry, hon_client) -> None:
+    """Raise a Repairs notice when the account's appliances change (client/inventory.py).
+
+    Every INVENTORY_CHECK_INTERVAL the list is read again and compared with the one the
+    setup was built from; a change seen on two reads in a row raises the notice
+    (appliances added, removed, or with a new firmware or series), a list back to the
+    setup's one clears it, and so does the reload the notice asks for, since every
+    setup starts by deleting it. Fixable (C2-2): its flow (repairs.py) reloads the entry
+    after a confirmation, so the reload stays the user's call and no reload loop is
+    possible. The notice carries counts only, no identity; its data the entry id.
+    """
+    from homeassistant.helpers import issue_registry as ir
+    from homeassistant.helpers.event import async_track_time_interval
+
+    from .client.inventory import InventoryWatch
+
+    issue_id = f"{INVENTORY_ISSUE_PREFIX}{entry.entry_id}"
+    try:
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
+    except Exception:  # noqa: BLE001 - a notice must never cost a setup
+        _LOGGER.debug("Setup debug: could not clear the inventory repair", exc_info=True)
+    # None: no list to compare with (the setup did not read one). An empty list is a
+    # baseline like any other: the first appliance added to the account is a change.
+    baseline = hon_client.inventory_signature
+    if baseline is None:
+        return
+    watch = InventoryWatch(baseline)
+
+    async def _check(_now) -> None:
+        try:
+            current = await hass.async_add_executor_job(hon_client.read_inventory_signature)
+        except Exception as err:  # noqa: BLE001 - the next check tries again
+            _LOGGER.debug("Inventory check: list read failed (%s)", type(err).__name__)
+            return
+        if current is None:
+            return
+        changes = watch.observe(current)
+        if changes is None:
+            return
+        # C2-3: an appliance the confirmed list no longer holds is not polled any more
+        # (an empty set, the list back to the setup's, polls them again).
+        retire = getattr(hon_client, "retire_appliances", None)
+        if callable(retire):
+            retire(watch.removed)
+        if not changes:
+            ir.async_delete_issue(hass, DOMAIN, issue_id)
+            return
+        _LOGGER.info("Inventory check: the account's appliances changed: %s", changes)
+        ir.async_create_issue(
+            hass,
+            DOMAIN,
+            issue_id,
+            is_fixable=True,
+            data={"entry_id": entry.entry_id},
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="inventory_changed",
+            translation_placeholders={key: str(value) for key, value in changes.items()},
+        )
+
+    entry.async_on_unload(async_track_time_interval(hass, _check, INVENTORY_CHECK_INTERVAL))
+
+
 def _superseded_ref_program_ids(coord_data) -> set[str]:
     """Appliance ids whose fridge program select was REPLACED, not merely dropped (#93).
 
@@ -1244,8 +1338,114 @@ async def async_remove_config_entry_device(
     # construction, whatever the poll returned. `base_entity.account_device_info`
     # builds the same identifier from the same constant.
     live_ids = set(coord_data) | {f"{entry.entry_id}{ACCOUNT_DEVICE_SUFFIX}"}
+    # The washer and dryer devices of a Laundry Centre are not appliances of the
+    # snapshot, only their LC is; each lives while its LC is there and its unit
+    # still reports keys of its own.
+    live_ids |= live_unit_device_ids(coord_data)
     ours = {ident for domain, ident in device.identifiers if domain == DOMAIN}
     return bool(ours) and not (ours & live_ids)
+
+
+# The entities whose published states the cycle log keeps (issue #138): when the Keep
+# Fresh switch and its phase, the stain dropdown and sensor, the phase, the programme
+# and the machine state showed what during a cycle. (domain, unique_id suffix); the
+# suffix is the event's `key`.
+_CYCLE_LOG_ENTITIES = (
+    ("switch", "opt_permanent_press"),
+    ("binary_sensor", "keep_fresh"),
+    ("select", "opt_stain_type"),
+    ("sensor", "stain_type"),
+    ("sensor", "program_phase"),
+    ("sensor", "program_name"),
+    ("sensor", "state"),
+)
+
+# What the cycle log keeps of a state that carries a favourite's name, and the one
+# entity whose state can: the other six publish enums or on/off.
+_FAVOURITE_STATE = "<favourite>"
+_FAVOURITE_KEY = "program_name"
+
+
+def _cycle_state(state, favourites) -> str | None:
+    """`state` as the cycle log may keep it: the whole state replaced by
+    `_FAVOURITE_STATE` when it carries one of `favourites`, ignoring case (a programme's
+    slug lowers its category), or the last dotted part of one.
+
+    Compared whole, before the log cuts the state: a cut name no longer matches the
+    names the dump masks with `_mask_favourites`, and would reach it.
+    """
+    if state is None:
+        return None
+    folded = str(state).casefold()
+    for name in favourites:
+        for spelling in {str(name).strip(), str(name).split(".")[-1].strip()}:
+            if spelling and spelling.casefold() in folded:
+                return _FAVOURITE_STATE
+    return str(state)
+
+
+def _track_cycle_entities(hass: HomeAssistant, entry: ConfigEntry, coord_data) -> None:
+    """Hand each new state of `_CYCLE_LOG_ENTITIES` to its appliance's cycle log, on
+    the followed types (`FOLLOWED_TYPES`), until the entry unloads.
+
+    After the platforms, so the registry names the entities' ids. Never raises into the
+    setup, and the callback, on Home Assistant's loop, never into the state machine
+    (the log's lock keeps it safe against the push thread). A change of the attributes
+    alone is not a new state and is not logged. A programme name that carries a
+    favourite's name is logged as `_FAVOURITE_STATE` (`_cycle_state`), and none at all
+    while the favourites cannot be read; the other states are logged as published.
+    """
+    try:
+        from homeassistant.core import callback
+        from homeassistant.helpers import entity_registry as er
+        from homeassistant.helpers.event import async_track_state_change_event
+
+        from . import ref_programs
+        from .client.engine.appliance import FOLLOWED_TYPES
+
+        registry = er.async_get(hass)
+        targets: dict[str, tuple[object, str]] = {}
+        for appliance_id, device in (coord_data or {}).items():
+            if not isinstance(device, Mapping) or device.get("type") not in FOLLOWED_TYPES:
+                continue
+            appliance = device.get("appliance")
+            if getattr(appliance, "cycle_log", None) is None:
+                continue
+            for domain, suffix in _CYCLE_LOG_ENTITIES:
+                entity_id = registry.async_get_entity_id(
+                    domain, DOMAIN, f"{appliance_id}_{suffix}"
+                )
+                if entity_id is not None:
+                    targets[entity_id] = (appliance, suffix)
+        if not targets:
+            return
+
+        @callback
+        def _on_state(event) -> None:
+            try:
+                target = targets.get(event.data.get("entity_id"))
+                if target is None:
+                    return
+                appliance, key = target
+                log = getattr(appliance, "cycle_log", None)
+                old, new = (
+                    getattr(event.data.get(name), "state", None)
+                    for name in ("old_state", "new_state")
+                )
+                if log is None or old == new:
+                    return
+                if key == _FAVOURITE_KEY:
+                    favourites = ref_programs.favourite_names(appliance)
+                    old, new = _cycle_state(old, favourites), _cycle_state(new, favourites)
+                log.entity(key=key, old=old, new=new)
+            except Exception:  # noqa: BLE001 - the log must never cost a state write
+                _LOGGER.debug("Cycle log failed", exc_info=True)
+
+        entry.async_on_unload(
+            async_track_state_change_event(hass, list(targets), _on_state)
+        )
+    except Exception:  # noqa: BLE001 - the log must never cost the setup
+        _LOGGER.debug("Setup debug: cycle log entity tracking skipped", exc_info=True)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -1300,6 +1500,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.config_entries.async_update_entry(entry, data=migrated)
 
     from .command_catalog_store import CommandCatalogStore
+    from .program_options import forget_choices_after_followed_starts
 
     catalog_store = CommandCatalogStore(hass, entry.entry_id)
     command_catalog_cache = await catalog_store.async_load()
@@ -1309,6 +1510,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         refresh_token=refresh_token,
         command_catalog_cache=command_catalog_cache,
         language=getattr(hass.config, "language", None),
+        auth_backend=entry.data.get(CONF_AUTH_BACKEND, AUTH_BACKEND_SALESFORCE),
     )
 
     # Initial client setup in executor (does not block HA's event loop)
@@ -1326,17 +1528,30 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # ConfigEntryAuthFailed -> the reauth flow, which CAN prompt for the OTP.
         _LOGGER.error("Unable to connect to hOn: %s", err)
         await _async_close_client(hon_client)
+        _persist_refresh_token_after_failure(hass, entry, hon_client)
         _raise_setup_error(err)
 
     # Persist a rotated refresh token so the next restart keeps skipping the full login
     # (and the 2FA prompt). Single helper, change-guarded (see _persist_refresh_token).
     _persist_refresh_token(hass, entry, hon_client)
 
+    # The coordinator built below, for the poll to reach the choices parked on it. A
+    # box rather than the name itself: the poll must work before the name is bound.
+    coordinator_box: list = []
+
     async def async_update_data() -> dict:
         """Fetch the updated data from all the hOn devices."""
         try:
             _LOGGER.debug("Coordinator debug: starting hOn data update")
+            poll_started = monotonic()
             data = await hon_client.async_get_appliances_data()
+            # Issue #112: a start made elsewhere and followed by the engine replaces
+            # the programme and options chosen in HA and not started -- those chosen
+            # before this poll began (PR #127 review, S9).
+            if coordinator_box:
+                forget_choices_after_followed_starts(
+                    coordinator_box[0], data, poll_started=poll_started
+                )
             await catalog_store.async_sync(hon_client)
             # A runtime token refresh / background re-auth may have rotated the refresh
             # token during this fetch; persist it (only on a real change) so it survives a
@@ -1394,6 +1609,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             update_method=async_update_data,
             update_interval=timedelta(seconds=SCAN_INTERVAL),
         )
+        coordinator_box.append(coordinator)
 
         # First fetch
         _LOGGER.debug("Setup debug: first coordinator refresh at startup")
@@ -1421,13 +1637,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # channel was inert and entities only refreshed on the 60s poll. The push
         # arrives on the awscrt thread, so the snapshot is built THERE (a coherent
         # intra-thread read of the just-mutated appliances) and the publish is hopped
-        # onto the HA event loop via call_soon_threadsafe; async_set_updated_data
-        # publishes WITHOUT triggering a new poll (the 60s poll stays as a
-        # reconciliation safety-net). Detached on unload.
+        # onto the HA event loop via call_soon_threadsafe. Detached on unload.
+        #
+        # The publish leaves the poll schedule alone. `async_set_updated_data` would
+        # also cancel and re-arm the 60s poll ("reset refresh interval"), so an
+        # appliance pushing more often than once a minute -- any running cycle --
+        # held the poll back until a minute passed with no push, and with it
+        # everything only a poll reads (activity, /history, the REST shadow).
+        # `last_update_success` is set as `async_set_updated_data` sets it, so a push
+        # still marks the data good after a failed poll.
         @callback
         def _publish_realtime(snapshot: dict) -> None:
             if snapshot:
-                coordinator.async_set_updated_data(snapshot)
+                coordinator.data = snapshot
+                coordinator.last_update_success = True
+                coordinator.async_update_listeners()
+
+        # The read after a command publishes the same way (B7-3, base_entity.py).
+        coordinator.publish_snapshot = _publish_realtime
 
         def _on_realtime_push(_arg) -> None:
             # Runs on the awscrt thread; must never let an exception reach it.
@@ -1478,9 +1705,29 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         except Exception as err:
             _LOGGER.debug("Legacy entity cleanup failed: %s", err)
 
+        # The parent device of each Laundry Centre, before the platforms hang the
+        # washer and dryer devices off it. Same rule: never block the setup. A
+        # failure is not silent, though: a child registered before its parent loses
+        # the link until an entity of it is registered again, at the latest on the
+        # next restart, so the user has to be able to see why.
+        try:
+            from homeassistant.helpers import device_registry as dr
+
+            dev_reg = dr.async_get(hass)
+            register_parent_devices(dev_reg, entry.entry_id, coordinator.data)
+        except Exception as err:
+            _LOGGER.warning(
+                "Laundry Centre parent device registration failed (%s); the washer "
+                "and dryer devices may show without their parent until the next "
+                "restart",
+                err,
+            )
+
         _LOGGER.debug("Setup debug: forwarding platforms %s", PLATFORMS)
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        _start_inventory_watch(hass, entry, hon_client)
         _LOGGER.debug("Setup debug: platform forwarding completed")
+        _track_cycle_entities(hass, entry, coordinator.data)
     except asyncio.CancelledError:
         if stored:
             unload_platforms = getattr(hass.config_entries, "async_unload_platforms", None)
@@ -1501,6 +1748,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 except Exception as err:
                     _LOGGER.warning("Error unloading platforms after failed setup: %s", err)
         _store_setup_failure(hass, entry, hon_client)
+        _persist_refresh_token_after_failure(hass, entry, hon_client)
         await _async_close_client(hon_client)
         raise
 

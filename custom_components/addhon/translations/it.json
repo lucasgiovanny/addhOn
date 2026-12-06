@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Accedi con il tuo account hOn",
-        "description": "Inserisci le credenziali dell'app Haier hOn. Le stesse email e password che usi sull'app mobile.\n\n⚠️ Questa integrazione è non ufficiale e usa le API hOn in modo non autorizzato da Haier.",
+        "description": "Inserisci le credenziali dell'app Haier hOn. Le stesse email e password che usi sull'app mobile.\n\nQuesta integrazione è non ufficiale e usa le API hOn in modo non autorizzato da Haier.",
         "data": {
           "email": "Email",
           "password": "Password",
@@ -164,6 +164,12 @@
   "device": {
     "diagnostics": {
       "name": "addhOn diagnostica"
+    },
+    "lc_washer": {
+      "name": "{name} Lavatrice"
+    },
+    "lc_dryer": {
+      "name": "{name} Asciugatrice"
     }
   },
   "entity": {
@@ -735,6 +741,42 @@
       },
       "heating_window": {
         "name": "Finestra di riscaldamento"
+      },
+      "anti_crease_time": {
+        "name": "Tempo antipiega"
+      },
+      "ac_power": {
+        "name": "Potenza Condizionatore"
+      },
+      "eco_index": {
+        "name": "Indice eco"
+      },
+      "water_efficiency": {
+        "name": "Efficienza idrica"
+      },
+      "water_saving": {
+        "name": "Risparmio d'acqua"
+      },
+      "liquid_detergent_dose": {
+        "name": "Dose detersivo liquido"
+      },
+      "powder_detergent_dose": {
+        "name": "Dose detersivo in polvere"
+      },
+      "probe_target_temp_1": {
+        "name": "Temperatura obiettivo Sonda 1"
+      },
+      "eco_window": {
+        "name": "Fascia eco"
+      },
+      "compressor_energy": {
+        "name": "Energia compressore"
+      },
+      "heater_energy": {
+        "name": "Energia resistenza elettrica"
+      },
+      "heat_produced": {
+        "name": "Calore prodotto"
       }
     },
     "binary_sensor": {
@@ -974,6 +1016,24 @@
       },
       "vacation_active": {
         "name": "Vacanza attiva"
+      },
+      "pause": {
+        "name": "In pausa"
+      },
+      "auto_detergent": {
+        "name": "Dosaggio automatico detersivo"
+      },
+      "auto_softener": {
+        "name": "Dosaggio automatico ammorbidente"
+      },
+      "water_tank_full": {
+        "name": "Serbatoio acqua pieno"
+      },
+      "probe_connected_1": {
+        "name": "Sonda 1 collegata"
+      },
+      "add_dish": {
+        "name": "Aggiunta stoviglie possibile"
       }
     },
     "switch": {
@@ -981,13 +1041,13 @@
         "name": "Boost"
       },
       "sleep": {
-        "name": "Modalità Notte"
+        "name": "Modalità notte"
       },
       "mute": {
-        "name": "Muto"
+        "name": "Modalità silenziosa"
       },
       "eco": {
-        "name": "Eco"
+        "name": "Suono tasti"
       },
       "rapid": {
         "name": "Rapido"
@@ -1126,6 +1186,18 @@
       },
       "tabs": {
         "name": "Pastiglie 3 in 1"
+      },
+      "sterilization_schedule": {
+        "name": "Sterilizzazione programmata"
+      },
+      "eco_mode": {
+        "name": "Modalità ECO"
+      },
+      "anti_crease_status": {
+        "name": "Antipiega"
+      },
+      "best_ironing": {
+        "name": "Stiro facile"
       }
     },
     "number": {
@@ -1148,7 +1220,7 @@
         "name": "Temperatura impostata Zona Inferiore"
       },
       "target_temp": {
-        "name": "Temperatura target"
+        "name": "Temperatura impostata"
       },
       "target_temp_oven": {
         "name": "Temperatura Forno"
@@ -1179,6 +1251,12 @@
       },
       "sterilization_temp": {
         "name": "Temperatura anti-legionella"
+      },
+      "sterilization_interval": {
+        "name": "Intervallo della sterilizzazione"
+      },
+      "sterilization_temperature": {
+        "name": "Temperatura della sterilizzazione"
       }
     },
     "select": {
@@ -1246,7 +1324,8 @@
           "hang_dry": "Pronto stendi",
           "smart_dry": "Asciugatura smart",
           "wool_dry": "Asciugatura lana",
-          "ready_to_wear": "Pronto indossa"
+          "ready_to_wear": "Pronto indossa",
+          "no_dry": "Senza asciugatura"
         }
       },
       "temp_level": {
@@ -1323,6 +1402,84 @@
           "lower": "Cesto inferiore",
           "both": "Entrambi i cesti"
         }
+      },
+      "wine_program": {
+        "name": "Programma"
+      },
+      "wine_program_zone2": {
+        "name": "Programma Zona 2"
+      },
+      "wine_program_zone3": {
+        "name": "Programma Zona 3"
+      },
+      "dry_time": {
+        "name": "Tempo di asciugatura",
+        "state": {
+          "10": "10 min",
+          "15": "15 min",
+          "20": "20 min",
+          "25": "25 min",
+          "30": "30 min",
+          "35": "35 min",
+          "40": "40 min",
+          "45": "45 min",
+          "50": "50 min",
+          "55": "55 min",
+          "59": "59 min",
+          "60": "60 min",
+          "70": "70 min",
+          "75": "75 min",
+          "80": "80 min",
+          "90": "90 min",
+          "95": "95 min",
+          "100": "100 min",
+          "105": "105 min",
+          "110": "110 min",
+          "120": "120 min",
+          "130": "130 min",
+          "135": "135 min",
+          "140": "140 min",
+          "150": "150 min",
+          "160": "160 min",
+          "170": "170 min",
+          "180": "180 min",
+          "190": "190 min",
+          "200": "200 min",
+          "210": "210 min",
+          "220": "220 min"
+        }
+      },
+      "stain_type": {
+        "name": "Tipo Macchia",
+        "state": {
+          "none": "Nessuna",
+          "wine": "Vino",
+          "grass": "Erba",
+          "soil": "Terra",
+          "blood": "Sangue",
+          "milk": "Latte",
+          "cooking_oil": "Olio da cucina",
+          "tea": "Tè",
+          "coffee": "Caffè",
+          "chocolate": "Cioccolato",
+          "lip_gloss": "Lucidalabbra",
+          "curry": "Curry",
+          "milk_tea": "Tè al latte",
+          "chili_oil": "Olio di peperoncino",
+          "blue_ink": "Inchiostro blu",
+          "color_pencil": "Matita colorata",
+          "shoe_cream": "Lucido da scarpe",
+          "oil_pastel": "Pastello a olio",
+          "blueberry": "Mirtillo",
+          "sweat": "Sudore",
+          "egg": "Uovo",
+          "ketchup": "Ketchup",
+          "baby_food": "Pappa",
+          "soy_sauce": "Salsa di soia",
+          "bean_paste": "Pasta di fagioli",
+          "chili_sauce": "Salsa piccante",
+          "fruit": "Frutta"
+        }
       }
     },
     "button": {
@@ -1358,6 +1515,9 @@
       },
       "clear_vacation": {
         "name": "Cancella periodo di vacanza"
+      },
+      "vacation_clear": {
+        "name": "Annulla vacanza"
       }
     },
     "fan": {
@@ -1419,6 +1579,21 @@
       "heating_window_end": {
         "name": "Fine finestra di riscaldamento"
       }
+    },
+    "event": {
+      "laundry_cycle": {
+        "name": "Ciclo",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "program_finished": "Programma terminato",
+              "care_started": "Fase di cura iniziata",
+              "care_finished": "Fase di cura terminata",
+              "cycle_ended": "Ciclo concluso"
+            }
+          }
+        }
+      }
     }
   },
   "exceptions": {
@@ -1468,10 +1643,10 @@
       "message": "Il purificatore deve risultare in funzione per cambiare questa impostazione."
     },
     "refresh_after_command_failed": {
-      "message": "Aggiornamento dopo il comando non riuscito."
+      "message": "Impossibile aggiornare i dati dopo il comando."
     },
     "refresh_after_command_failed_error": {
-      "message": "Aggiornamento dopo il comando non riuscito: {error}"
+      "message": "Impossibile aggiornare i dati dopo il comando: {error}"
     },
     "swing_not_supported": {
       "message": "Questo apparecchio non supporta l'oscillazione verticale."
@@ -1499,12 +1674,56 @@
     },
     "vacation_dates_inverted": {
       "message": "Finestra vacanza non valida: l'inizio {start} è dopo la fine {end}."
+    },
+    "wine_temperature_no_program": {
+      "message": "Nessun programma di questa zona accetta {value} °C (ammessi: {allowed}). Non è stato inviato nulla."
+    },
+    "remote_control_off": {
+      "message": "Il controllo remoto è disattivato sull'apparecchio: attivalo dal pannello dell'apparecchio per avviare un programma da Home Assistant."
+    },
+    "hvac_mode_not_supported": {
+      "message": "Modalità \"{mode}\" non supportata da questo apparecchio."
+    },
+    "hpwh_write_not_supported": {
+      "message": "Questo scaldacqua non accetta questa impostazione da Home Assistant: la sua serie o lo schema dei suoi comandi non è supportato."
+    },
+    "hpwh_vacation_dates_order": {
+      "message": "La vacanza deve finire dopo il giorno in cui inizia."
+    },
+    "hpwh_sterilization_unreadable": {
+      "message": "Le impostazioni attuali della sterilizzazione non si leggono, quindi non si possono rimandare invariate: riprova dopo il prossimo aggiornamento."
+    },
+    "hpwh_eco_first": {
+      "message": "Passa prima alla modalità Eco."
+    },
+    "hpwh_eco_days_invalid": {
+      "message": "Con fasce diverse per giorno scegli uno o più giorni consecutivi, da lunedì a domenica."
+    },
+    "hpwh_eco_different_only": {
+      "message": "Giorni e altre fasce valgono solo con lo schema different."
+    },
+    "hpwh_eco_window_invalid": {
+      "message": "La fascia {window} non è valida: scrivi HH:MM-HH:MM, minuti 00, 15, 30 o 45, con la fine dopo l'inizio e senza sovrapporsi a un'altra fascia."
+    },
+    "hpwh_eco_too_many_windows": {
+      "message": "Al massimo 3 fasce per gruppo."
     }
   },
   "issues": {
     "ref_program_select_replaced": {
       "title": "Il menu a tendina dei programmi del frigo è stato sostituito",
       "description": "Il menu a tendina unico dei programmi del frigo (`select.…_ref_program`) è stato rimosso, perché l'apparecchio non funziona così: Super Cool, Super Freeze, Auto-Set e Modalità Vacanza sono quattro impostazioni indipendenti e possono essere attive insieme, e spegnerne una ne spegneva altre tre.\n\nAdesso sono quattro interruttori. Il cassetto My Zone ha un suo selettore di modalità, e ogni preset scaricato ha un pulsante che lo invia.\n\n**Ogni automazione o script che chiamava `select.select_option` sulla vecchia entità va aggiornato.** Non segnalerà nessun errore: Home Assistant risponde a una chiamata verso un'entità che non esiste più con un avviso nel log e una chiamata di servizio riuscita, quindi l'automazione continua a girare senza fare niente.\n\nChiudi questo avviso quando hai controllato."
+    },
+    "inventory_changed": {
+      "title": "Gli apparecchi del tuo account hOn sono cambiati",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Ricarica l'integrazione",
+            "description": "Dall'ultimo caricamento dell'integrazione l'elenco degli apparecchi del tuo account hOn è cambiato: {added} aggiunti, {removed} rimossi, {updated} con firmware o serie nuovi.\n\nConferma per ricaricare l'integrazione e vedere il cambiamento. Fino ad allora gli apparecchi tolti dall'account non vengono più letti e risultano non disponibili. Questo avviso sparisce da solo anche se l'elenco torna com'era."
+          }
+        }
+      }
     }
   }
 }

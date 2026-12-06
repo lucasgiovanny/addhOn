@@ -174,6 +174,32 @@ class CommandCatalogRepositoryOwnershipTest(unittest.TestCase):
         self.assertIs(hon_threads[-1], client._hon_thread)
         self.assertNotIn(caller_thread, calls)
 
+    def test_the_history_re_read_runs_on_the_dedicated_hon_thread(self) -> None:
+        # Issues #112/#115: the dump re-reads `/history`; the GET must use the client's
+        # own loop and session, never Home Assistant's.
+        client = HonClient(email="e@x", password="p")
+        caller_thread = threading.current_thread()
+        seen: list[threading.Thread] = []
+
+        class _Appliance:
+            async def refresh_command_history(self) -> None:
+                seen.append(threading.current_thread())
+
+        def run_on_hon_loop(coro, timeout=None):
+            result: list[object] = []
+            hon_thread = threading.Thread(
+                target=lambda: result.append(asyncio.run(coro)), name="history-owner"
+            )
+            hon_thread.start()
+            hon_thread.join()
+            return result[0]
+
+        client._run_on_hon_loop = run_on_hon_loop  # type: ignore[assignment]
+        client.refresh_command_history_sync(_Appliance())
+
+        self.assertEqual(1, len(seen))
+        self.assertIsNot(caller_thread, seen[0])
+
 
 class AuthDiagnosticClientTest(unittest.TestCase):
     def test_constructor_creates_enabled_trace(self) -> None:
@@ -1199,6 +1225,34 @@ class DiscoveryLogRedactionTest(unittest.TestCase):
         self.assertNotIn(nick1, str(ctx.exception))  # nor the raised coded error
         self.assertNotIn(nick2, str(ctx.exception))
 
+    def test_the_first_rate_limit_stops_the_round(self) -> None:
+        # Owner's decision of 2026-11-27: no retry on a 429, and no request for the
+        # appliances after it in the same round.
+        apps = [
+            types.SimpleNamespace(
+                mac_address=f"AA:BB:CC:DD:EE:{n}", unique_id=f"AA:BB:CC:DD:EE:{n}",
+                appliance_type="REF", nick_name=f"n{n}",
+                attributes={}, settings={}, statistics={},
+            )
+            for n in ("11", "22")
+        ]
+        c = HonClient(email="e@x", password="p")
+        c._first_poll_done = True
+        calls = []
+
+        async def fake_get_appliances():
+            return apps
+
+        def limited(appliance):
+            calls.append(appliance.nick_name)
+            raise RuntimeError("hOn rate limited (status 429)")
+
+        c.async_get_appliances = fake_get_appliances  # type: ignore[assignment]
+        c._update_appliance_sync = limited  # type: ignore[assignment]
+        with self.assertRaises(Exception):
+            asyncio.run(c.async_get_appliances_data())
+        self.assertEqual(["n11"], calls)
+
     def test_the_all_failed_wrapper_forwards_the_phase_of_its_cause(self) -> None:
         # `__init__.py` reads `phase` off the wrapper and never walks `__cause__`, so a
         # wrapper that drops it files phase=null in Download Diagnostics for a cause that
@@ -1244,7 +1298,7 @@ class RealtimeWiringSourceGuard(unittest.TestCase):
         # ...and marshalled onto the HA loop (NOT a direct coordinator call from the
         # awscrt thread, which would be unsafe).
         self.assertIn("call_soon_threadsafe", src)
-        self.assertIn("async_set_updated_data", src)
+        self.assertIn("async_update_listeners", src)
         # detached on unload
         self.assertIn("subscribe_updates(None)", src)
 
@@ -1262,8 +1316,20 @@ class RealtimeWiringSourceGuard(unittest.TestCase):
         start = src.index("def _publish_realtime")
         end = src.index("subscribe_updates(None)", start)
         push_region = src[start:end]
-        self.assertIn("async_set_updated_data", push_region)
         self.assertNotIn("async_request_refresh", push_region)
+
+    def test_init_push_leaves_the_poll_schedule_alone(self) -> None:
+        # `async_set_updated_data` cancels and re-arms the 60s poll: an appliance
+        # pushing more often than once a minute (a running cycle) kept the poll from
+        # ever running. The push publishes the snapshot and notifies, nothing else.
+        src = (self._COMPONENT / "__init__.py").read_text(encoding="utf-8")
+        start = src.index("def _publish_realtime")
+        end = src.index("def _on_realtime_push", start)
+        publish = src[start:end]
+        self.assertNotIn("async_set_updated_data(", publish)
+        self.assertIn("coordinator.data = snapshot", publish)
+        self.assertIn("coordinator.last_update_success = True", publish)
+        self.assertIn("coordinator.async_update_listeners()", publish)
 
     def test_hon_client_exposes_realtime_api(self) -> None:
         src = (self._COMPONENT / "hon_client.py").read_text(encoding="utf-8")

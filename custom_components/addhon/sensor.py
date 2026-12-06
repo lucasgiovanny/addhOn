@@ -16,9 +16,10 @@ NOT be changed, otherwise already-registered entities would be duplicated/orphan
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 import math
+import time
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -31,12 +32,14 @@ from homeassistant.const import (
     EntityCategory,
     UnitOfEnergy,
     UnitOfMass,
+    UnitOfPower,
     UnitOfTemperature,
     UnitOfTime,
     UnitOfVolume,
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
 
 from .base_entity import (
     HonAccountCoordinatorEntity,
@@ -44,6 +47,7 @@ from .base_entity import (
     HonBaseEntity,
     coordinator_data_map,
 )
+from .client.engine.hqd_duration import delay_counts_to_end, started_programme_duration
 from .const import (
     APPLIANCE_AC,
     APPLIANCE_AP,
@@ -53,6 +57,7 @@ from .const import (
     APPLIANCE_HO,
     APPLIANCE_HOB,
     APPLIANCE_HW,
+    APPLIANCE_LC,
     APPLIANCE_IH,
     APPLIANCE_KT,
     APPLIANCE_OV,
@@ -75,14 +80,18 @@ from .const import (
     AC_ATTR_HUMIDITY_INDOOR,
     AC_ATTR_OUTDOOR_TEMP,
     AC_ATTR_PM25,
+    AC_ATTR_POWER,
     AC_ATTR_TOTAL_ENERGY,
     DOMAIN,
     DW_LEVEL_MAP,
     MACHINE_MODE_MAP,
+    PROGRAM_PENDING_STORE,
     RVC_POWER_MAP,
     RVC_STATE_MAP,
     STAIN_TYPE_MAP,
     TD_ATTR_CYCLES,
+    LC_TUMBLE_DRYER_PHASE_MAP,
+    LC_WASHING_PHASE_MAP,
     TUMBLE_DRYER_PHASE_MAP,
     WASHING_PHASE_MAP,
     WASHING_PHASE_MAP_HQD,
@@ -90,10 +99,12 @@ from .const import (
     WM_ATTR_CURRENT_ENERGY,
     WM_ATTR_CURRENT_WATER,
     WM_ATTR_DELAY,
+    WM_ATTR_DELAY_STATUS,
     WM_ATTR_DIRT_LEVEL,
     WM_ATTR_DRY_LEVEL,
     WM_ATTR_ERRORS,
     WM_ATTR_LOADING,
+    WM_ATTR_PROGRAM,
     WM_ATTR_PROGRAM_NAME,
     WM_ATTR_PROGRAM_PHASE,
     WM_ATTR_REMAINING,
@@ -112,8 +123,34 @@ from .air_purifier import (
     filter_remaining,
     normalize_error,
 )
+from .appliance_errors import (
+    error_codes,
+    error_state,
+    is_no_error,
+    troubleshooting_params,
+    troubleshooting_text,
+)
 from .debug_utils import redact_id
 from .hpwh import HPWH_STATES, heat_pump_state
+from .hpwh import (
+    HPWH_DATE,
+    HPWH_ENERGY_COUNTERS,
+    HPWH_ENERGY_STORE,
+    HPWH_MODE_MAP,
+    HPWH_STATES,
+    Lifetime,
+    appliance_series,
+    device_year,
+    eco_window_attributes,
+    eco_window_text,
+    heat_pump_state,
+    lifetime_as_dict,
+    lifetime_from_dict,
+    lifetime_step,
+    mode_key,
+    water_level_percent,
+    year_windows,
+)
 from .hon_commands import (
     find_settings_param,
     param_range,
@@ -136,6 +173,12 @@ from .hw_values import (
     hw_weekday,
 )
 from .program_labels import for_coordinator
+from .program_labels import for_coordinator, lc_label_target
+from .program_options import (
+    catalog_declares_ancillary,
+    cycle_option_raw,
+    programme_ancillary_raw,
+)
 from .ref_programs import model_zones as _model_zones, my_zone_code_for_value, my_zone_codes
 
 _LOGGER = logging.getLogger(__name__)
@@ -205,6 +248,19 @@ class HonSensorEntityDescription(SensorEntityDescription):
     # whose setpoint reads 0, which is a legitimate mode (#93). Defaults to None: no
     # existing entity changes behaviour.
     requires_zone: str | None = None
+    # Laundry Centre unit (`"WM"` / `"TD"`) the entity belongs to (#124): it sits on that
+    # unit's child device and its unique_id carries the unit. None everywhere else.
+    unit: str | None = None
+    # When True, what the running cycle was started with comes first, then the shadow
+    # (`program_options.cycle_option_raw`, issue #138): for a value the shadow does not
+    # report during a cycle. Defaults off: no existing entity changes behaviour.
+    cycle_option: bool = False
+    # When True `attr_key` is an ancillary key of the programme catalogue, not a shadow
+    # key: a `gated` entity then exists where at least one programme declares it (the
+    # catalogue replaces the shadow as the gate's source), and reads it
+    # off the programme under way, else the one selected (`programme_ancillary_raw`).
+    # Defaults off: no existing entity changes behaviour.
+    catalog_ancillary: bool = False
 
 
 # State + remaining time: identical for washer/washer-dryer/tumble dryer.
@@ -301,6 +357,29 @@ def _phase_dry(raw) -> str | None:
     if raw is None:
         return None
     return TUMBLE_DRYER_PHASE_MAP.get(str(raw))
+
+
+def _lc_phase(raw, table: dict[str, str]) -> str | None:
+    """Look a phase number up in an LC table: None if missing, garbage or unlisted.
+
+    The LC tables carry no SKIP entry, so there is nothing to step back over (#124).
+    """
+    if raw is None:
+        return None
+    try:
+        return table.get(str(int(float(raw))))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def lc_wash_phase(raw) -> str | None:
+    """`WMprPhase` -> washing-phase ENUM key, on the Laundry Centre washer table."""
+    return _lc_phase(raw, LC_WASHING_PHASE_MAP)
+
+
+def lc_dry_phase(raw) -> str | None:
+    """`TDprPhase` -> dryer-phase ENUM key, on the Laundry Centre dryer table."""
+    return _lc_phase(raw, LC_TUMBLE_DRYER_PHASE_MAP)
 
 
 def _stain(raw) -> str | None:
@@ -432,11 +511,15 @@ _PHASE_DRY = HonSensorEntityDescription(
     options=sorted(set(TUMBLE_DRYER_PHASE_MAP.values())),
     value_fn=_phase_dry,
 )
+# The washer, washer-dryer and dryer fault register, shown as the app shows it: the
+# raw value is a hex bitmask and the app keeps the code of its lowest set bit
+# (`errorBitmask`, apk2 decomp.txt @1551402-1551498; see appliance_errors). Every
+# code goes in the `codes` attribute (HonErrorsSensor).
 _ERRORS = HonSensorEntityDescription(
     key="errors",
     icon="mdi:alert-circle-outline",
     attr_key=WM_ATTR_ERRORS,
-    value_fn=_as_text,
+    value_fn=error_state,
 )
 _DELAY = HonSensorEntityDescription(
     key="delay_time",
@@ -486,6 +569,7 @@ _WASH_EXTRA: tuple[HonSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.ENUM,
         options=sorted(set(STAIN_TYPE_MAP.values())),
         value_fn=_stain,
+        cycle_option=True,
     ),
 )
 
@@ -508,6 +592,29 @@ _WASH_DOSE: tuple[HonSensorEntityDescription, ...] = (
     ),
     _g_grams("detergent_weight", "haier_DetergentWeight"),
     _g_grams("softener_weight", "haier_SoftenerWeight"),
+    # The detergent dose the programme suggests, in quarters, read off the programme
+    # catalogue (`catalog_ancillary`). The app reads both from the programme's
+    # ancillaryParameters fixedValue (the options view @4311864-4311878, the detail
+    # screen @4865565-4865580) and shows each as "<value>/4" under
+    # DETERGENT_DOSE_SUGGESTIONS (@4312790-4312894), on every washing screen but the
+    # dryer's (@4311752). Off by default as secondary readings. The app has no
+    # softener dose.
+    HonSensorEntityDescription(
+        key="liquid_detergent_dose",
+        attr_key="liquidDetergentDose",
+        icon="mdi:cup-water",
+        gated=True,
+        catalog_ancillary=True,
+        entity_registry_enabled_default=False,
+    ),
+    HonSensorEntityDescription(
+        key="powder_detergent_dose",
+        attr_key="powderDetergentDose",
+        icon="mdi:cup",
+        gated=True,
+        catalog_ancillary=True,
+        entity_registry_enabled_default=False,
+    ),
 )
 # Drum-load estimate (kg) the machine derives before/after a cycle. gvigroux-live
 # on WM/WD; gated (not every model auto-weighs). `weight` is the cross-model
@@ -561,10 +668,20 @@ _DRYER: tuple[HonSensorEntityDescription, ...] = (
     ),
 )
 
-# Air conditioner. ENERGY NOTE: hOn does NOT provide cumulative kWh for AS-class
-# ACs (totalElectricityUsed reports 0 from the device itself, it is not a
-# placeholder of ours). We keep the sensor anyway (useful on ACs that do report
-# it); for real energy an external meter is needed.
+# Air conditioner. ENERGY NOTE (#147): `totalElectricityUsed` is a counter in Wh on
+# the ACs that meter (AS35SBBHRA-MB: 16-minute steps worth 289-660 W as Wh, with
+# `acInput` reading 682 W in the same dump), and 0 from the device itself on the
+# ones that do not -- it is not a placeholder of ours. Declared in Wh and shown in
+# kWh: the state stays the number the device sent and Home Assistant converts it.
+# The washer publishes the SAME key in kWh, so the unit belongs to this row and
+# to no shared code. The hOn app never reads the counter: its consumption screen
+# is a cloud series already in kWh.
+#
+# The power row lives only where the device reports `acInput`.
+AC_POWER_KEY = "power"
+# Seconds between two published power readings: the device pushes a new one about
+# every 2 s while it runs (#126), some 1,800 recorder rows an hour unthrottled.
+AC_POWER_MIN_INTERVAL = 30.0
 _AC: tuple[HonSensorEntityDescription, ...] = (
     HonSensorEntityDescription(
         key="temp_indoor",
@@ -597,9 +714,31 @@ _AC: tuple[HonSensorEntityDescription, ...] = (
         key="total_energy",
         translation_key="ac_total_energy",
         attr_key=AC_ATTR_TOTAL_ENERGY,
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
+        # Wh for every air conditioner, by decision (2026-11-11): no model has been
+        # seen counting in kWh. The -MB units are proven in Wh; read as kWh the -PA
+        # units of #73 exceed 5.8 times what the appliance can draw; the others
+        # report 0, which is 0 in either unit.
+        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,  # was kWh until v5.29.0
+        # Upgrade path, by decision too: same unique_id, no statistics migration. An
+        # entity registered in kWh keeps showing kWh; its value drops 1000 times, the
+        # recorder reads that as a meter reset, and the statistics recorded before
+        # stay 1000 times too high. The CHANGELOG says so and how to correct them.
+        suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,  # the display unit
         state_class=SensorStateClass.TOTAL_INCREASING,
+        device_class=SensorDeviceClass.ENERGY,
+    ),
+    HonSensorEntityDescription(
+        key=AC_POWER_KEY,
+        translation_key="ac_power",
+        attr_key=AC_ATTR_POWER,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        # Created at setup from the attributes the device reports then, as every
+        # gated row is: an `acInput` that first shows up later gets its entity at
+        # the next reload of the integration. The three dumps that carry it have it
+        # from the first shadow, 0 with the unit off.
+        gated=True,  # no late creation, for this row as for the others
     ),
     HonSensorEntityDescription(
         key="pm25",
@@ -980,6 +1119,18 @@ _OVEN: tuple[HonSensorEntityDescription, ...] = (
     ),
     _g_temp("probe_temp_1", "tempEmployedProbe1"),
     _g_temp("probe_temp_2", "tempEmployedProbe2"),
+    # The temperature the probe cook is driven to. The app lists it among the oven
+    # shadow keys (OV_PARAMS_ENUM, APP @1549034) and divides the probe reading by it
+    # for the cook progress (tempEmployedProbe1 * 100 / tempSelEmployedProbe1,
+    # @2271186-2271250). A setpoint, not a measurement: no state_class.
+    HonSensorEntityDescription(
+        key="probe_target_temp_1",
+        attr_key="tempSelEmployedProbe1",
+        icon="mdi:thermometer-probe",
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        device_class=SensorDeviceClass.TEMPERATURE,
+        gated=True,
+    ),
     _g_text("errors", "errors", icon="mdi:alert-circle-outline"),
 )
 
@@ -1008,6 +1159,44 @@ _DISHWASHER: tuple[HonSensorEntityDescription, ...] = (
         gated=True,
     ),
     _g_text("errors", "errors", icon="mdi:alert-circle-outline"),
+    # Programme ratings, read off the programme catalogue (`catalog_ancillary`), off
+    # by default as secondary readings.
+    # ecoIndex: the eco level, 1 to 5 in half steps. The app reads its fixedValue
+    # (getEcoIndexLevel, APP @1379367-1379404), maps the scheduled programme's to the
+    # expected energy (getExpectedEnergyConsumptionDW, @4897909-4897925) and draws
+    # five icons under DW.DETAIL_SCHEDULE.ECO_LEVEL (@4899313-4899334).
+    HonSensorEntityDescription(
+        key="eco_index",
+        attr_key="ecoIndex",
+        icon="mdi:leaf",
+        gated=True,
+        catalog_ancillary=True,
+        entity_registry_enabled_default=False,
+    ),
+    # waterEfficiency: a 1 to 5 rating. The app reads the programme's fixedValue
+    # (@1397294-1397304, Number() @1398772-1398787) and labels it
+    # WASH.COMMONS.EFFICIENCY.MIN..MAX through ceil(value) - 1 (@2202505-2202508).
+    HonSensorEntityDescription(
+        key="water_efficiency",
+        attr_key="waterEfficiency",
+        icon="mdi:water-check",
+        gated=True,
+        catalog_ancillary=True,
+        entity_registry_enabled_default=False,
+    ),
+    # waterSaving: the water saved against washing by hand, in percent. Declared by
+    # the catalogue (fixedValue 78 on our XS6B0S3FSB fixture); the app's statistics
+    # read it off a completed cycle instead, as parseInt(waterSaving) / 100
+    # (getWaterEfficiencyValue, APP @4217159-4217185).
+    HonSensorEntityDescription(
+        key="water_saving",
+        attr_key="waterSaving",
+        icon="mdi:water-percent",
+        native_unit_of_measurement="%",
+        gated=True,
+        catalog_ancillary=True,
+        entity_registry_enabled_default=False,
+    ),
 )
 
 # Wine cellar (WC): ambient + per-zone temperature + per-zone humidity. Zone 1
@@ -1586,6 +1775,21 @@ _HEAT_PUMP_WH: tuple[HonSensorEntityDescription, ...] = _WATER_HEATER + (
     _g_hw_time("sterilization_time", "sterilizationTime",
                icon="mdi:bacteria-outline"),
     _g_hw_config("power_supply_source", "powerSupplySource", icon="mdi:transmission-tower"),
+    # The anti-legionella start time is the `time` entity of time.py (block 5).
+)
+
+# Its energy (#115): key, whether it is a consumption (the ENERGY device class, the
+# one the Energy dashboard takes) rather than the heat produced, and whether it is
+# enabled by default. The series each key adds up are `hpwh.HPWH_ENERGY_COUNTERS`.
+# Counters, not readings: each needs its own past, which no description row can
+# hold, so they are HonHeatPumpEnergySensor, created in async_setup_entry. The app
+# never shows the compressor or the element alone, only their sum (doc 5 section 3), so
+# those two ship disabled.
+_HPWH_ENERGY: tuple[tuple[str, bool, bool], ...] = (
+    ("total_energy", True, True),
+    ("compressor_energy", True, False),
+    ("heater_energy", True, False),
+    ("heat_produced", False, True),
 )
 
 # Robot vacuum (RVC): battery, state, time, power, areas, errors.
@@ -1748,6 +1952,64 @@ _AIR_PURIFIER: tuple[HonSensorEntityDescription, ...] = (
     ),
 )
 
+def _by_key(
+    rows: tuple[HonSensorEntityDescription, ...], key: str
+) -> HonSensorEntityDescription:
+    return next(row for row in rows if row.key == key)
+
+
+def _lc_row(
+    base: HonSensorEntityDescription, unit: str | None, attr_key: str, **changes
+) -> HonSensorEntityDescription:
+    """A Laundry Centre row: the washer/dryer description, re-pointed at the LC key.
+
+    Everything but the attribute, the unit and the gate stays the existing row's, so
+    the translation key, the classes and the ENUM options are the WM / TD ones (#124).
+    """
+    return replace(base, unit=unit, attr_key=attr_key, gated=True, **changes)
+
+
+# Laundry Centre (LC, #124): one MAC carrying a washer and a dryer, read-only. The unit
+# rows sit on the unit's child device; the two energy totals are the machine's and stay
+# on the LC. Every row is created only where the shadow carries its key.
+_LC: tuple[HonSensorEntityDescription, ...] = (
+    _lc_row(_by_key(_WASH_CONSUMPTION, "total_energy"), None, "totalElectricityUsed"),
+    _lc_row(_by_key(_WASH_CONSUMPTION, "current_energy"), None, "currentElectricityUsed"),
+    _lc_row(_STATE, "WM", "WMmachMode"),
+    # The hour half is a fallback for the creation gate only, so a unit reporting just
+    # the hours still gets its remaining time: the class itself reads both halves.
+    _lc_row(_REMAINING, "WM", "WMremainingTimeMM", attr_fallbacks=("WMremainingTimeHH",)),
+    _lc_row(_PROGRAM_NAME, "WM", "WMprogramName"),
+    _lc_row(_PHASE_WASH, "WM", "WMprPhase", value_fn=lc_wash_phase),
+    # Raw, as before: the app decodes only the `errors` key itself (@1529284-1529300,
+    # @3398700-3398775), never the unit-prefixed ones of a Laundry Centre.
+    _lc_row(_ERRORS, "WM", "WMerrors", value_fn=_as_text),
+    _lc_row(_by_key(_WASH_CONSUMPTION, "total_washes"), "WM", "WMtotalWashCycle"),
+    _lc_row(_by_key(_WASH_CONSUMPTION, "total_water"), "WM", "WMtotalWaterUsed"),
+    _lc_row(_by_key(_WASH_CONSUMPTION, "current_water"), "WM", "WMcurrentWaterUsed"),
+    _lc_row(_by_key(_WASH_DOSE, "current_wash_cycle"), "WM", "WMcurrentWashCycle"),
+    # Unprefixed on the shadow: the dosing system belongs to the machine's washer.
+    _lc_row(_by_key(_WASH_DOSE, "detergent_level"), "WM", "detergentPercent"),
+    _lc_row(_by_key(_WASH_DOSE, "detergent_weight"), "WM", "haier_DetergentWeight"),
+    _lc_row(_by_key(_WASH_DOSE, "softener_weight"), "WM", "haier_SoftenerWeight"),
+    _lc_row(_STATE, "TD", "TDmachMode"),
+    _lc_row(_REMAINING, "TD", "TDremainingTimeMM", attr_fallbacks=("TDremainingTimeHH",)),
+    _lc_row(_PROGRAM_NAME, "TD", "TDprogramName"),
+    _lc_row(_PHASE_DRY, "TD", "TDprPhase", value_fn=lc_dry_phase),
+    _lc_row(_ERRORS, "TD", "TDerrors", value_fn=_as_text),
+    # Neutral name on purpose: whether this is the time left or the set duration is not
+    # known (117 on the dump, during the anti-crease); the app never reads it.
+    HonSensorEntityDescription(
+        key="anti_crease_time",
+        attr_key="TDantiCreaseTime",
+        unit="TD",
+        gated=True,
+        icon="mdi:tshirt-crew",
+        native_unit_of_measurement=UnitOfTime.MINUTES,
+        device_class=SensorDeviceClass.DURATION,
+    ),
+)
+
 SENSORS: dict[str, tuple[HonSensorEntityDescription, ...]] = {
     APPLIANCE_AC: _AC,
     APPLIANCE_AP: _AIR_PURIFIER,
@@ -1769,6 +2031,7 @@ SENSORS: dict[str, tuple[HonSensorEntityDescription, ...]] = {
     APPLIANCE_WH: _WATER_HEATER,
     APPLIANCE_HW: _HEAT_PUMP_WH,
     APPLIANCE_RVC: _VACUUM,
+    APPLIANCE_LC: _LC,
 }
 
 
@@ -1824,13 +2087,27 @@ async def async_setup_entry(
             # Capability-gating (Tier 2 only): skip the sensors whose attribute
             # is not exposed by the device. The historic types (gated=False) stay
             # always created, as before.
-            if (
+            if description.catalog_ancillary:
+                # Gated on the catalogue instead of the shadow: the app reads these
+                # off a programme's `ancillaryParameters`.
+                if not catalog_declares_ancillary(data.get("appliance"), description.attr_key):
+                    continue
+            elif (
                 description.gated
                 and description.attr_key not in attributes
                 and not any(k in attributes for k in description.attr_fallbacks)
             ):
                 continue
-            if description.key == PROGRAM_NAME_KEY:
+            if description.unit is not None and description.key == PROGRAM_NAME_KEY:
+                # A Laundry Centre unit's name is an engine slug in the LC namespace
+                # scheme, which only the LC remap can turn into a label (#124).
+                entity_class = HonLcProgramNameSensor
+            elif description.unit is not None and description.key == "remaining_time":
+                # The LC reports the time as an hour half and a minute half (#124).
+                entity_class = HonLcRemainingTimeSensor
+            elif description.unit is not None:
+                entity_class = HonSensor
+            elif description.key == PROGRAM_NAME_KEY:
                 # Needs the appliance type + the coordinator's catalog to resolve the
                 # i18n key, neither of which a value_fn can see (#71).
                 entity_class = HonProgramNameSensor
@@ -1848,8 +2125,23 @@ async def async_setup_entry(
                 # The table depends on the model's platform, which a value_fn cannot
                 # see (#112).
                 entity_class = HonWashPhaseSensor
+            elif description is _ERRORS:
+                # Every code of the register, which a value_fn cannot publish.
+                entity_class = HonErrorsSensor
+            elif description is _DELAY and app_type in (APPLIANCE_WM, APPLIANCE_WD):
+                # A model that counts the delay to the end of the cycle needs the
+                # programme's duration and the start history (#131).
+                entity_class = HonWashDelaySensor
+            elif description.catalog_ancillary:
+                # The programme's value needs the appliance's catalogue and the
+                # selection store, which a value_fn cannot see.
+                entity_class = HonProgrammeAncillarySensor
             elif app_type == APPLIANCE_AP:
                 entity_class = HonAirPurifierSensor
+            elif app_type == APPLIANCE_AC and description.key == AC_POWER_KEY:
+                # Rate-limited, which needs the last published value: a value_fn
+                # only ever sees the number (#147).
+                entity_class = HonAcPowerSensor
             else:
                 entity_class = HonSensor
             if entity_class is HonMyZoneModeSensor:
@@ -1906,6 +2198,7 @@ async def async_setup_entry(
         ):
             entities.append(HonHeatPumpStateSensor(coordinator, appliance_id))
             created.append(HonHeatPumpStateSensor.KEY)
+        # Upstream's eco-window and energy sensors are skipped: the fork's own rows cover them.
         _LOGGER.debug(
             "Sensor debug: '%s' (type=%s, id=%s) -> %d/%d sensors %s",
             data.get("name", "Haier"),
@@ -1966,11 +2259,25 @@ class HonSensor(HonBaseEntity, SensorEntity):
         self._attr_translation_key = description.translation_key or description.key
         self._attr_unique_id = f"{appliance_id}_{description.key}"
         self._attr_entity_registry_enabled_default = description.enabled_default
+        if description.unit is not None:
+            # A Laundry Centre unit: its own child device and a unique_id that names it,
+            # since the washer and the dryer share every key (#124).
+            self._unit = description.unit
+            self._attr_unique_id = f"{appliance_id}_{description.unit}_{description.key}"
 
     @property
     def native_value(self):
         skip_zero = self.entity_description.zero_is_missing
-        raw = self._get_attr(self.entity_description.attr_key)
+        raw = None
+        if self.entity_description.cycle_option:
+            cycle = cycle_option_raw(self._appliance_data, self.entity_description.attr_key)
+            # A cycle code the description does not map would show unknown where the
+            # shadow has a value: it is used only when it renders.
+            value_fn = self.entity_description.value_fn
+            if cycle is not None and (value_fn is None or value_fn(cycle) is not None):
+                raw = cycle
+        if raw is None:
+            raw = self._get_attr(self.entity_description.attr_key)
         for fallback in self.entity_description.attr_fallbacks:
             if raw is not None and not (skip_zero and _is_zeroish(raw)):
                 break
@@ -1980,6 +2287,29 @@ class HonSensor(HonBaseEntity, SensorEntity):
             if self.entity_description.value_fn_needs_attrs:
                 return value_fn(raw, self._get_attr)
             return value_fn(raw)
+        if raw is None:
+            return None
+        try:
+            return float(raw)
+        except (ValueError, TypeError):
+            return None
+
+
+class HonProgrammeAncillarySensor(HonSensor):
+    """A value of the programme catalogue, as the app shows it for a programme.
+
+    Read off the programme under way, else the one selected in Home Assistant
+    (`program_options.programme_ancillary_raw`), never off the shadow.
+    """
+
+    @property
+    def native_value(self):
+        raw = programme_ancillary_raw(
+            self._appliance,
+            self.entity_description.attr_key,
+            self._get_attr("machMode"),
+            self._coordinator_store(PROGRAM_PENDING_STORE).get(self._appliance_id),
+        )
         if raw is None:
             return None
         try:
@@ -2014,6 +2344,46 @@ class HonProgramNameSensor(HonSensor):
         return label or raw
 
 
+class HonLcProgramNameSensor(HonSensor):
+    """Program name of a Laundry Centre unit, through the app's LC remap (#124).
+
+    `WMprogramName` / `TDprogramName` are slugs such as `hqd_wm_smart`, which the catalog
+    knows as `HQD_SMART` under the washer (or dryer) namespace; `lc_label_target` is the
+    app's `remapProgramTitleLc`. Falls back to the raw slug, like the single-unit sensor.
+    """
+
+    @property
+    def native_value(self):
+        raw = super().native_value
+        if not isinstance(raw, str):
+            return raw
+        label = for_coordinator(self.coordinator).label(*lc_label_target(raw))
+        return label or raw
+
+
+class HonLcRemainingTimeSensor(HonSensor):
+    """Remaining minutes of a Laundry Centre unit: an hour half plus a minute half (#124).
+
+    A missing half counts as zero; with both missing, or either present but not a
+    finite number, there is no duration to report.
+    """
+
+    @property
+    def native_value(self):
+        raw = (
+            self._get_attr(f"{self._unit}remainingTimeHH"),
+            self._get_attr(self.entity_description.attr_key),
+        )
+        if all(half is None for half in raw):
+            return None
+        try:
+            hours, minutes = (0.0 if half is None else float(half) for half in raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        total = hours * 60 + minutes
+        return total if math.isfinite(total) else None
+
+
 class HonWashPhaseSensor(HonSensor):
     """Washer / washer-dryer phase, read off the table of the model's platform (#112).
 
@@ -2033,6 +2403,209 @@ class HonWashPhaseSensor(HonSensor):
     @property
     def native_value(self):
         return wash_phase(self._get_attr(self.entity_description.attr_key), self._hqd)
+
+
+# Coordinator store holding the troubleshooting texts, keyed by
+# (appliance id, error code, language). Shared by the entities of one entry.
+_TROUBLESHOOTING_STORE = "troubleshooting_texts"
+
+
+class HonErrorsSensor(HonSensor):
+    """The washer / washer-dryer / dryer fault register, decoded as the app decodes it.
+
+    The state is the code the app shows (`error_state`); the `codes` attribute holds
+    every code the register carries, lowest bit first, and is empty with no fault.
+
+    For a fault, the `title` and `steps` attributes carry the cloud's text for that
+    code, as the app shows it (`config/v1/troubleshooting`, see
+    appliance_errors.troubleshooting_params). It is asked for only when the code
+    CHANGES to a fault, or Home Assistant's language changes, in a background task,
+    and kept per (appliance, code, language): the minute poll never waits for it and
+    never repeats it. A failed request is asked once more on the next poll; an empty
+    answer means no text. Both are logged at DEBUG.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # The (appliance, code, language) last asked for, None with no fault.
+        self._seen_key: tuple[str, str, str] | None = None
+        self._fetching: set[tuple[str, str, str]] = set()
+
+    @property
+    def _raw_errors(self):
+        return self._get_attr(self.entity_description.attr_key)
+
+    @property
+    def _fault_code(self) -> str | None:
+        raw = self._raw_errors
+        if is_no_error(raw):
+            return None
+        return error_state(raw)
+
+    @property
+    def _language(self) -> str:
+        # The language Home Assistant is set to, as for the program labels.
+        config = getattr(self.hass, "config", None)
+        return str(getattr(config, "language", None) or "en").split("-")[0]
+
+    def _text_key(self, code: str) -> tuple[str, str, str]:
+        return (self._appliance_id, code, self._language)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, object]:
+        attributes: dict[str, object] = {"codes": error_codes(self._raw_errors)}
+        code = self._fault_code
+        if code is not None:
+            text = self._coordinator_store(_TROUBLESHOOTING_STORE).get(self._text_key(code))
+            if isinstance(text, dict):
+                attributes.update(text)
+        return attributes
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self._request_text_on_change()
+
+    def _handle_coordinator_update(self) -> None:
+        self._request_text_on_change()
+        super()._handle_coordinator_update()
+
+    def _request_text_on_change(self) -> None:
+        code = self._fault_code
+        # The language is part of the key: a fault still active when Home Assistant
+        # changes language is asked for again, in the new one.
+        key = None if code is None or self.hass is None else self._text_key(code)
+        if key == self._seen_key:
+            return
+        self._seen_key = key
+        if key is None:
+            return
+        if key in self._coordinator_store(_TROUBLESHOOTING_STORE) or key in self._fetching:
+            return
+        self._fetching.add(key)
+        self.hass.async_create_background_task(
+            self._async_fetch_text(key), name=f"addhon troubleshooting {code}"
+        )
+
+    async def _async_fetch_text(self, key: tuple[str, str, str]) -> None:
+        _appliance_id, code, language = key
+        try:
+            fetch = getattr(self._hon_client, "troubleshooting_sync", None)
+            if not callable(fetch):
+                return
+            params = troubleshooting_params(
+                self._appliance, code, language, self._attributes
+            )
+            payload = await self.hass.async_add_executor_job(fetch, params)
+        except Exception as error:  # noqa: BLE001 - no text is the only consequence
+            _LOGGER.debug(
+                "Troubleshooting text for error %s on %s not available: %s",
+                code,
+                redact_id(self._appliance_id),
+                type(error).__name__,
+            )
+            if self._seen_key == key:
+                self._seen_key = None  # the next poll asks once more
+            return
+        finally:
+            self._fetching.discard(key)
+        text = troubleshooting_text(payload)
+        if text is None:
+            _LOGGER.debug(
+                "Troubleshooting text for error %s on %s: empty answer",
+                code,
+                redact_id(self._appliance_id),
+            )
+            return
+        self._coordinator_store(_TROUBLESHOOTING_STORE)[key] = text
+        self.async_write_ha_state()
+
+
+class HonWashDelaySensor(HonSensor):
+    """Washer / washer-dryer start delay; minutes to the start where the delay ends (#131).
+
+    A model with `delayType: end` on HQD (`hqd_duration.delay_counts_to_end`) neither
+    publishes `delayTime` in its shadow nor counts it to the start: its `remainingTimeMM`
+    runs to the END of the cycle. The app's dashboard puts the start at that end minus
+    the programme's duration (`HQDSchedule`, apk2 decomp.txt:2586120), while the phase
+    is SCHEDULED and `delayStatus` is above 0. Decisions of 2026-10-16: the duration of
+    the newest `/history` start with the shadow's `prCode` (D1, D5), 0 when nothing
+    waits (D3), whole minutes rounded half up (H5), unknown when the duration is not
+    known. Every other model reads `delayTime`, as before.
+    """
+
+    @property
+    def native_value(self):
+        if not delay_counts_to_end(self._appliance):
+            return super().native_value
+        delay_status = _finite(self._get_attr(WM_ATTR_DELAY_STATUS))
+        if (
+            wash_phase(self._get_attr(WM_ATTR_PROGRAM_PHASE), True) != "scheduled"
+            or delay_status is None
+            or delay_status <= 0
+        ):
+            return 0
+        remaining = _finite(self._get_attr(WM_ATTR_REMAINING))
+        if remaining is None:
+            return None
+        duration = started_programme_duration(
+            self._appliance, self._get_attr(WM_ATTR_PROGRAM)
+        )
+        if duration is None:
+            return None
+        return max(0, math.floor(remaining - duration + 0.5))
+
+
+def _finite(raw) -> float | None:
+    """`raw` as a finite number, None when absent or unreadable."""
+    try:
+        number = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+class HonAcPowerSensor(HonSensor):
+    """Power an air conditioner draws, published at most every 30 seconds (#147).
+
+    `acInput` arrives over MQTT about every 2 s while the unit runs, moving by a
+    few watts each time (394-403 over 18 s in the #126 log). Every push already
+    refreshes all the entities, so following it would be one state change and one
+    recorder row per message. The reading is held instead: a new figure replaces
+    the published one only once `AC_POWER_MIN_INTERVAL` has passed since that one
+    went out. The last figure of a run is not lost to the hold -- when the pushes
+    stop, the 60 s poll reads the entity again after the window has closed.
+
+    A reading that cannot be interpreted -- not a number, NaN, an infinity -- is
+    never held back, and neither is the first one after it: unknown is shown at
+    once, not papered over with an old number.
+    """
+
+    _published: float | None = None
+    _published_at: float | None = None
+
+    @staticmethod
+    def _monotonic() -> float:
+        # Looked up at call time so a test can drive the clock.
+        return time.monotonic()
+
+    @property
+    def native_value(self):
+        # NaN and the infinities are floats to Python and a reading to no one: they
+        # are unknown, like a value that is not a number at all.
+        value = _finite(super().native_value)
+        if value is None:
+            self._published = self._published_at = None
+            return None
+        now = self._monotonic()
+        if (
+            self._published is not None
+            and self._published_at is not None
+            and now - self._published_at < AC_POWER_MIN_INTERVAL
+        ):
+            return self._published
+        # Only a finite figure gets this far, so only one is ever held.
+        self._published, self._published_at = value, now
+        return value
 
 
 class HonMyZoneTempSensor(HonSensor):
@@ -2411,6 +2984,174 @@ class HonHeatPumpStateSensor(HonBaseEntity, SensorEntity):
     @property
     def native_value(self) -> str | None:
         return heat_pump_state(self._get_attr, self._now(), self._series)
+
+
+class HonHeatPumpEcoWindowSensor(HonBaseEntity, SensorEntity):
+    """The current or next eco window of a heat-pump water heater (HW, #113).
+
+    DERIVED like `HonHeatPumpStateSensor`, from the same `hpwh.schedule_window`, so
+    the window shown here is the one the state is computed with; read at each
+    coordinator update for the same reason. The attributes carry the whole
+    schedule: every set window of both groups, the scheme and the days.
+    """
+
+    KEY = "eco_window"
+    _attr_translation_key = KEY
+    _attr_icon = "mdi:calendar-clock"
+
+    def __init__(self, coordinator, appliance_id: str) -> None:
+        super().__init__(coordinator, appliance_id)
+        self._attr_unique_id = f"{appliance_id}_{self.KEY}"
+
+    @staticmethod
+    def _now():
+        # Local time, lazily imported: see HonHeatPumpStateSensor._now.
+        from homeassistant.util import dt as dt_util
+
+        return dt_util.now()
+
+    @property
+    def native_value(self) -> str | None:
+        return eco_window_text(
+            self._get_attr, self._now(), appliance_series(self._appliance)
+        )
+
+    @property
+    def extra_state_attributes(self) -> dict[str, object]:
+        return eco_window_attributes(self._get_attr)
+
+
+class _EnergyCountersData(ExtraStoredData):
+    """The counters of one energy entity, {series: record}, kept for the next start."""
+
+    def __init__(self, records: dict[str, dict]) -> None:
+        self.records = records
+
+    def as_dict(self) -> dict[str, dict]:
+        return self.records
+
+
+def _slots(window: tuple[float, ...] | None) -> str:
+    return "" if window is None else ";".join(f"{value:g}" for value in window)
+
+
+class HonHeatPumpEnergySensor(HonBaseEntity, SensorEntity, RestoreEntity):
+    """kWh of a heat-pump water heater, counted here and never decreasing (#115).
+
+    One `hpwh.Lifetime` per series of `hpwh.HPWH_ENERGY_COUNTERS[key]`, summed. Each
+    starts from its series' five-year total, the app's own figure, and then adds
+    only the gains `hpwh.year_step` accepts: neither the yearly restart nor the
+    window forgetting its oldest year is a drop Home Assistant could misread, and a
+    drop the appliance cannot explain, or a series from before the new year coming
+    back, is held, never counted. Unknown until every series has been read once --
+    a series of five zeros for an hour without a break -- and an unreadable series
+    later keeps the last total.
+
+    TOTAL, not TOTAL_INCREASING: if a defect here ever made the sum fall, TOTAL takes
+    the difference off once, where TOTAL_INCREASING would count the next value in
+    full (doc 5 section 8.6). The counters survive a restart through Home Assistant's
+    restore data, which it keeps seven days for an entity that does not come back;
+    without it each counter starts over from the five-year total of its next
+    reading. The state is also left in the coordinator for the diagnostics.
+    """
+
+    _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
+    _attr_state_class = SensorStateClass.TOTAL
+
+    def __init__(
+        self,
+        coordinator,
+        appliance_id: str,
+        key: str,
+        *,
+        consumption: bool,
+        enabled: bool,
+    ) -> None:
+        super().__init__(coordinator, appliance_id)
+        self._key = key
+        self._counted = HPWH_ENERGY_COUNTERS[key]
+        self._counters = {name: Lifetime() for name in self._counted}
+        self._attr_unique_id = f"{appliance_id}_{key}"
+        self._attr_translation_key = key
+        # Heat is not a consumption: without the device class the Energy dashboard
+        # does not take it for one without a warning (doc 5 section 2.2).
+        self._attr_device_class = SensorDeviceClass.ENERGY if consumption else None
+        if not consumption:
+            self._attr_icon = "mdi:heat-wave"
+        if not enabled:
+            self._attr_entity_registry_enabled_default = False
+
+    async def async_added_to_hass(self) -> None:
+        # The previous run first, so that no reading -- not even one a coordinator
+        # update might deliver while the entity is being added -- is judged without it.
+        last = await self.async_get_last_extra_data()
+        records = last.as_dict() if last is not None else None
+        if isinstance(records, dict):
+            self._counters = {
+                name: lifetime_from_dict(records.get(name)) for name in self._counted
+            }
+        _LOGGER.debug(
+            "Sensor debug: appliance %s %s restored %s",
+            redact_id(self._appliance_id),
+            self._key,
+            {name: state.total for name, state in self._counters.items()},
+        )
+        await super().async_added_to_hass()
+        self._advance()
+
+    @property
+    def extra_restore_state_data(self) -> ExtraStoredData | None:
+        records = self._records()
+        return _EnergyCountersData(records) if records else None
+
+    def _handle_coordinator_update(self) -> None:
+        self._advance()
+        super()._handle_coordinator_update()
+
+    @staticmethod
+    def _monotonic() -> float:
+        # The clock an hour of zeros is measured with before it may be a seed.
+        return time.monotonic()
+
+    def _records(self) -> dict[str, dict]:
+        return {
+            name: record
+            for name, state in self._counters.items()
+            if (record := lifetime_as_dict(state)) is not None
+        }
+
+    def _advance(self) -> None:
+        year = device_year(self._get_attr(HPWH_DATE))
+        # All three series, even for a counter of one: five zeros are a reading only
+        # beside a sibling that is not zero.
+        windows = year_windows(self._get_attr)
+        now = self._monotonic()
+        for name in self._counted:
+            before = self._counters[name]
+            after = lifetime_step(before, windows[name], year, now=now)
+            self._counters[name] = after
+            if after.refusals != before.refusals:
+                # INFO, once per refusal: from now on this entity counts less than the
+                # appliance says, and that has to be legible without debug.
+                _LOGGER.info(
+                    "Sensor debug: appliance %s reports %s=%s, a drop from %s that is "
+                    "not the new-year slide: %s holds at %g kWh (issue #115)",
+                    redact_id(self._appliance_id),
+                    name,
+                    _slots(after.refused),
+                    _slots(after.ref.window),
+                    self._key,
+                    after.total,
+                )
+        store = self._coordinator_store(HPWH_ENERGY_STORE)
+        store.setdefault(self._appliance_id, {})[self._key] = self._records()
+
+    @property
+    def native_value(self) -> float | None:
+        totals = [state.total for state in self._counters.values()]
+        if any(total is None for total in totals):
+            return None
+        return sum(totals)
 
 
 class HonDebugStatusSensor(HonAccountEntity, SensorEntity):

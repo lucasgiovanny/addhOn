@@ -189,6 +189,9 @@ def _install_stubs() -> None:
     button_mod.ButtonEntity = getattr(
         button_mod, "ButtonEntity", type("ButtonEntity", (), {})
     )
+    # The heat-pump water heater's sterilization time (block 5): entity base only.
+    time_mod = _mod("homeassistant.components.time")
+    time_mod.TimeEntity = getattr(time_mod, "TimeEntity", type("TimeEntity", (), {}))
 
     # time platform. kw_only dataclass like the other description bases, so
     # HonTimeEntityDescription can extend it.
@@ -247,15 +250,8 @@ def _tk(description) -> str:
 
 def _collect_code_keys() -> dict[str, set[str]]:
     from custom_components.addhon import (
-        binary_sensor,
-        date,
-        fan,
-        number,
-        ref_programs,
-        select,
-        sensor,
-        switch,
-        water_heater,
+        binary_sensor, button, date, fan, number, ref_programs, select, sensor, switch,
+        time, water_heater,
     )
     # `time` shadows the stdlib module name, so it is imported under an alias rather
     # than added to the tuple above.
@@ -272,6 +268,9 @@ def _collect_code_keys() -> dict[str, set[str]]:
     used["sensor"].add(sensor.HonMeanWaterConsumption._attr_translation_key)
     used["sensor"].add(sensor.HonHwUsableHotWater._attr_translation_key)
     used["sensor"].add(sensor.HonHeatPumpStateSensor._attr_translation_key)
+    used["sensor"].add(sensor.HonHeatPumpEcoWindowSensor._attr_translation_key)
+    # The heat-pump water heater's energy counters: fixed keys from one table.
+    used["sensor"].update(key for key, _consumption, _enabled in sensor._HPWH_ENERGY)
     used["sensor"].update(
         f"remaining_time_zone{zone}" for zone in sensor._HOB_ZONES
     )
@@ -295,6 +294,8 @@ def _collect_code_keys() -> dict[str, set[str]]:
         # The AP timing numbers are built outside the NUMBERS table (they dispatch
         # rather than send), so they have to register themselves here.
         | {_tk(d) for d in number._AP_TIMING_NUMBERS}
+        # So are the heat-pump water heater's sterilization numbers (block 5).
+        | {_tk(d) for d in number._HPWH_STERILIZATION_NUMBERS}
     )
     # HonSettingsSwitch names from description.key (AC toggles + wine-cooler light); the
     # pause + debug switches use fixed keys; the program-option switches (#35) come from
@@ -308,8 +309,12 @@ def _collect_code_keys() -> dict[str, set[str]]:
         # direction's ON and a sparse stopProgram for its OFF.
         | {d.key for d in switch._REF_MODE_SWITCHES}
         | {"pause", "debug_logging", "mqtt_realtime_debug"}
-        # The heat-pump water heater boost (#113): a fixed-key class.
+        # The heat-pump water heater boost (#113) and its sterilization schedule
+        # (block 5): fixed-key classes.
         | {switch.HonHeatPumpBoostSwitch._attr_translation_key}
+        | {switch.HonHeatPumpSterilizationSwitch._attr_translation_key}
+        # The air conditioner's Eco mode: a programme start, not a settings flag.
+        | {switch.HonAcEcoModeSwitch._attr_translation_key}
         # The cooker hood's power switch is a fixed-key class, not a table row: it
         # writes `onOffStatus`, which the hood's settings command does not declare,
         # and it needs one command per direction.
@@ -330,6 +335,8 @@ def _collect_code_keys() -> dict[str, set[str]]:
         }
         | {d.translation_key for d in select._PROGRAM_OPTION_SELECTS}
         | {d.translation_key for d in select._AC_DIRECTION_SELECTS}
+        # The wine cellar's programme select, one per zone the module knows.
+        | {select.HonWineProgramSelect.key_for(zone) for zone in select.WINE_ZONES}
     )
     # Fixed-key buttons: they set _attr_translation_key on the class rather than
     # carrying a description row, so there is no table to read them from.
@@ -344,6 +351,9 @@ def _collect_code_keys() -> dict[str, set[str]]:
         "force_refresh",
         "reset_debug",
         "clear_vacation",
+        "start_program", "stop_program", "force_refresh", "reset_debug",
+        # The heat-pump water heater's vacation clear (block 5): a fixed-key class.
+        button.HonHeatPumpVacationClearButton._attr_translation_key,
     } | {f"ref_preset_{code}" for code in ref_programs.REF_DOWNLOAD_PRESETS}
     # Vacation-window dates (HW/WH): translation_key defaults from description.key.
     used["date"] = {_tk(d) for descs in date.DATES.values() for d in descs}
@@ -394,7 +404,9 @@ class EntityTranslationKeyTest(unittest.TestCase):
 
         Both halves are checked, not just the key: a notice with a title and no
         description renders as a heading over an empty panel, which is worse than no
-        notice at all -- the user knows something happened and not what.
+        notice at all -- the user knows something happened and not what. A fixable
+        notice carries its description in the step of its fix flow instead (hassfest
+        takes one or the other, C2-2).
         """
         blocks = {}
         for lang in ("en", "it"):
@@ -405,10 +417,19 @@ class EntityTranslationKeyTest(unittest.TestCase):
         self.assertEqual(set(blocks["en"]), set(blocks["it"]))
         for lang, block in blocks.items():
             for key, text in block.items():
-                for half in ("title", "description"):
-                    self.assertTrue(
-                        (text.get(half) or "").strip(), f"[{lang}] issues.{key}.{half}"
-                    )
+                self.assertTrue((text.get("title") or "").strip(), f"[{lang}] issues.{key}.title")
+                steps = (text.get("fix_flow") or {}).get("step") or {}
+                if steps:
+                    self.assertNotIn("description", text, f"[{lang}] issues.{key}")
+                    for step, body in steps.items():
+                        self.assertTrue(
+                            (body.get("description") or "").strip(),
+                            f"[{lang}] issues.{key}.fix_flow.step.{step}.description",
+                        )
+                    continue
+                self.assertTrue(
+                    (text.get("description") or "").strip(), f"[{lang}] issues.{key}.description"
+                )
 
 
 def _code_translation_key_literals() -> set[str]:

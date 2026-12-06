@@ -69,6 +69,8 @@ def _run(coro):
 class _StallingAuth:
     """The Salesforce flow, reduced to its timing. Doubles the NETWORK, nothing else."""
 
+    allows_password_relogin = True  # HonAuth's contract
+
     def __init__(
         self,
         refresh_seconds: float = 0.0,
@@ -442,6 +444,16 @@ class CallSiteTableIsCompleteTest(unittest.TestCase):
         ),
         "resend_mfa_code_sync": "budget.COMMAND",
         "run_command_sync": "budget.COMMAND",
+        # One GET of `/history` for the diagnostics dump (issues #112, #115).
+        "refresh_command_history_sync": "budget.COMMAND",
+        # One POST of the appliance list for the inventory notice (decision 2026-11-27).
+        "read_inventory_signature": "budget.APPLIANCE_LIST",
+        # Two GETs of `cellar/v1` for the diagnostics dump (issue #149).
+        "probe_wine_cellar_sync": "budget.CELLAR_PROBE",
+        # One GET of `config/v1/troubleshooting` when an error code appears.
+        "troubleshooting_sync": "budget.TROUBLESHOOTING",
+        # One GET of the context of the appliance a command went to, per zone clone (B7-3).
+        "refresh_after_command_sync": "budget.COMMAND_REFRESH",
         "dispatch_patch_sync": "budget.COMMAND",
         "command_catalog_cache_snapshot": "budget.CLOSE",
         "command_catalog_census": "budget.CLOSE",
@@ -514,6 +526,8 @@ class BudgetedScopeTableIsCompleteTest(unittest.TestCase):
         "hon_client.py": {
             # The first-poll rehydration, under the same pair `_build_appliance` opens.
             "_do_update": ["budget.APPLIANCE_ONE"],
+            # The context read after a command (B7-3).
+            "_read": ["budget.CYCLE_READ"],
         },
     }
 
@@ -565,7 +579,7 @@ class AuthScopesSuspendTheCallerTest(unittest.TestCase):
 
     EXPECTED = {
         "_check_headers": [("AUTH_REFRESH", True), ("AUTH_FULL", True)],
-        "_refresh_after_rejection": [("AUTH_REFRESH", True)],
+        "refresh_after_rejection": [("AUTH_REFRESH", True)],
         "_reauth_after_rejection": [("AUTH_FULL", True)],
         "submit_mfa_code": [("MFA_RESUME", True)],
     }

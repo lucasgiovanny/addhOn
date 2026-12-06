@@ -19,16 +19,21 @@ here: they use a handler without auth and do not enter the setup flow of our
 appliances; not implemented because not used.
 
 `appliance` is duck-typed (`Any`): we only read `.appliance_type`, `.appliance_model_id`,
-`.mac_address`, `.code`, `.info` (dict), `.options`. This way `transport/` stays
+`.mac_address`, `.code`, `.info` (dict), `.options`, and, when it has them, the cycle
+log's `.cycle_log` and `.start_estimate()` (issue #138). This way `transport/` stays
 decoupled from the engine, as the whole native layer is.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import quote
 
 from . import device as _device
+from .cellar import json_shape, wine_list_summary
 from .command_catalog import (
     CommandCatalogFetch,
     CommandCatalogRequest,
@@ -38,7 +43,7 @@ from .command_catalog import (
 from .connection import HonConnection
 from .parse import APPLIANCE_LIST_PATH, parse_appliance_list, probe_appliance_list
 from .tokens import token_person_account_id
-from .values import API_URL
+from .values import API_URL, CONFIG_MICROSERVICE
 from ...debug_utils import redact_identity, safe_key_names, structure_only
 from ...error_codes import APPLIANCE_LIST_EMPTY, classify
 
@@ -48,8 +53,9 @@ _LOGGER = logging.getLogger(__name__)
 def _redacted_body(data: dict[str, Any]) -> Any:
     """A send body as the debug log may show it: `redact_identity`, plus `prStr`.
 
-    `attributes.prStr` is what a washer start names its programme with, and for a
-    favourite that is the user's own text (issue #112). Masked here and only here:
+    `attributes.prStr` is what a washer, washer-dryer or tumble-dryer start names its
+    programme with, and for a favourite that is the user's own text (issues #112,
+    #133). Masked here and only here:
     the key is not an identity key, and a fridge's `parameters.prStr` (a catalog
     key) stays readable in every log.
     """
@@ -58,6 +64,143 @@ def _redacted_body(data: dict[str, Any]) -> Any:
     if isinstance(attributes, dict) and "prStr" in attributes:
         attributes["prStr"] = "***"
     return redacted
+
+
+# A cloud error is the vendor's free text: bounded, so a stack dump cannot flood a log
+# line users paste into public issues.
+_CLOUD_ERROR_MAX_CHARS = 300
+# How much of it is scanned at all. Masking only shortens the text, so this many
+# characters always cover the 300 printed; the cap keeps a huge answer from costing
+# the client loop anything (PR #127 review).
+_CLOUD_ERROR_SCAN_CHARS = 1000
+
+# What in that free text could name someone, masked before the ERROR line (always
+# emitted, unlike the DEBUG payload line). Emails and UUIDs by shape; then any run of
+# 15+ token characters mixing letters and digits: a JWT segment, a Salesforce or
+# cognito id, a hex digest, a serial. A plain word ("ConditionalCheckFailedException")
+# has no digit and a timestamp breaks at ':' well short of 15, so both stay readable.
+# Each pattern may only START where its run of characters starts (the lookbehinds):
+# restarting inside a long run made the email pattern quadratic (PR #127 review,
+# 32 KB without "@" took 2.8 s).
+_EMAIL_RE = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+_TOKEN_RE = re.compile(r"(?<![\w+/=-])(?=[\w+/=-]*\d)(?=[\w+/=-]*[A-Za-z])[\w+/=-]{15,}")
+# Every character either pattern above can match: what the scan bound cut through.
+_MASKABLE_PUNCTUATION = frozenset("_.+/=@-")
+
+
+def _drop_cut_run(text: str) -> str:
+    """`text` without the run the scan bound cut through, which no pattern can judge.
+
+    Half a token can be shorter than `_TOKEN_RE`'s 15 characters, and masking what
+    precedes it can slide it into the printed part.
+    """
+    end = len(text)
+    while end and (text[end - 1].isalnum() or text[end - 1] in _MASKABLE_PUNCTUATION):
+        end -= 1
+    return text[:end]
+
+
+def _scrub_cloud_text(text: str) -> str:
+    """Cloud-chosen text as an always-emitted log line may show it.
+
+    Bounded twice: at most `_CLOUD_ERROR_SCAN_CHARS` are scanned, the run the bound
+    cuts through dropped whole (`_drop_cut_run`), and at most
+    `_CLOUD_ERROR_MAX_CHARS` printed. A MAC is masked, as everywhere in the logs,
+    and so is anything shaped like an email, a UUID or a token (`_TOKEN_RE`).
+    Masking by shape is not a guarantee, which is why only the errorType goes
+    through here (see `_cloud_error`).
+    """
+    if len(text) > _CLOUD_ERROR_SCAN_CHARS:
+        text = _drop_cut_run(text[:_CLOUD_ERROR_SCAN_CHARS]) + "..."
+    text = redact_identity(text)
+    for pattern in (_EMAIL_RE, _UUID_RE, _TOKEN_RE):
+        text = pattern.sub("***", text)
+    if len(text) > _CLOUD_ERROR_MAX_CHARS:
+        text = text[: _CLOUD_ERROR_MAX_CHARS - 3] + "..."
+    return text
+
+
+def _cloud_error(payload: Any) -> str | None:
+    """The cloud's own name for a refused send, for the ERROR line; None without one.
+
+    Issue #126: Haier's command handler, an AWS Lambda, could not start and answered
+    `{"errorType": "Runtime.ImportModuleError", "errorMessage": "Unable to import
+    module 'handler': ..."}` with no resultCode. The errorType names the failure;
+    the errorMessage is the vendor's free text, which no shape-based scrubbing makes
+    safe for a line that is always emitted and pasted into public issues (PR #127
+    review), so it stays in the DEBUG payload line only.
+    """
+    if not isinstance(payload, dict) or payload.get("errorType") in (None, ""):
+        return None
+    return _scrub_cloud_text(str(payload["errorType"]))
+
+
+# The types whose start the cycle log keeps with the engine's estimate of its duration.
+_ESTIMATED_TYPES = frozenset({"WM", "WD", "TD"})
+
+
+def _estimated_minutes(appliance: Any, data: dict[str, Any]) -> int | None:
+    """The minutes the appliance expects the cycle of the start `data` to last (issue
+    #138), asked of its `start_estimate` with the body as it went out: the engine's
+    `HonAppliance.start_estimate`. None when the appliance has no such method, answers
+    anything but a whole number, or raises."""
+    try:
+        estimate = getattr(appliance, "start_estimate", None)
+        if not callable(estimate):
+            return None
+        minutes = estimate(
+            data.get("commandName"),
+            data.get("programName"),
+            data.get("parameters"),
+            data.get("ancillaryParameters"),
+        )
+        return minutes if type(minutes) is int else None
+    except Exception:  # noqa: BLE001 - diagnostics only
+        _LOGGER.debug("Cycle log: no estimated duration", exc_info=True)
+        return None
+
+
+def _note_command(
+    appliance: Any, data: dict[str, Any], outcome: str, *, code: Any = None,
+    error: str | None = None,
+) -> None:
+    """A command sent, and how the cloud answered, in the appliance's cycle log (issue
+    #138). The command's `timestamp` is the one `/history` keeps; a washer,
+    washer-dryer or dryer start adds the appliance's estimate of its duration
+    (`_estimated_minutes`), asked before the log's lock. Never raises."""
+    try:
+        log = getattr(appliance, "cycle_log", None)
+        if log is not None:
+            extra: dict[str, Any] = {}
+            if (
+                data.get("commandName") == "startProgram"
+                and getattr(appliance, "appliance_type", None) in _ESTIMATED_TYPES
+            ):
+                extra["estimated_min"] = _estimated_minutes(appliance, data)
+            log.command(
+                name=data.get("commandName"),
+                programme=data.get("programName"),
+                sent=data.get("timestamp"),
+                outcome=outcome,
+                code=code,
+                error=error,
+                **extra,
+            )
+    except Exception:  # noqa: BLE001 - diagnostics only
+        _LOGGER.debug("Cycle log failed", exc_info=True)
+
+
+def _note_sent(appliance: Any, data: dict[str, Any]) -> None:
+    """Hand an accepted body to the appliance (`HonAppliance.note_sent_command`), which
+    keeps the last start for the AC's Eco switch. Never raises."""
+    try:
+        if callable(note := getattr(appliance, "note_sent_command", None)):
+            note(data)
+    except Exception:  # noqa: BLE001 - bookkeeping only, the send already succeeded
+        _LOGGER.debug("Sent command bookkeeping failed", exc_info=True)
 
 
 def _command_timestamp() -> str:
@@ -213,6 +356,15 @@ class HonApi:
     def auth(self) -> Any:
         """The connection's auth object."""
         return self._connection.auth
+
+    @property
+    def refresh_generation(self) -> int:
+        """The connection's token generation, for a rejection to name later."""
+        return self._connection.refresh_generation
+
+    async def refresh_after_rejection(self, gen_at_send: int) -> None:
+        """Refresh the tokens of generation `gen_at_send` after a server refused them."""
+        await self._connection.refresh_after_rejection(gen_at_send)
 
     def _person_account_id(self) -> str | None:
         """The account id OUR id_token claims, for `account_match`. Never emitted.
@@ -461,22 +613,64 @@ class HonApi:
         return payload if isinstance(payload, dict) else {}
 
     async def load_statistics(self, appliance: Any) -> dict:
+        return await self._load_statistics(appliance, "v1")
+
+    async def load_statistics_v2(self, appliance: Any) -> dict:
+        """`GET /commands/v2/statistics`, the endpoint the hOn app reads the statistics
+        of every laundry appliance from (apk2 decomp.txt @3333896-3333916), with the
+        same two parameters as v1. The engine tries it first on those types and falls
+        back to `load_statistics` (issue #138); nothing else calls it."""
+        return await self._load_statistics(appliance, "v2")
+
+    async def _load_statistics(self, appliance: Any, version: str) -> dict:
         params = {
             "macAddress": appliance.mac_address,
             "applianceType": appliance.appliance_type,
         }
-        url = f"{API_URL}/commands/v1/statistics"
+        url = f"{API_URL}/commands/{version}/statistics"
         async with self._connection.get(url, params=params) as response:
             data = await response.json(content_type=None)
         payload = data.get("payload", {}) if isinstance(data, dict) else {}
         return payload if isinstance(payload, dict) else {}
 
     async def load_maintenance(self, appliance: Any) -> dict:
+        """`GET /commands/v1/maintenance-cycle` with the two parameters the hOn app
+        sends for every appliance, `macAddress` and `applianceType` (apk2 decomp.txt
+        @1346942-1346975; `apk2/analysis/issue138-beta3/21`), the type as the statistics
+        read sends it. Only `macAddress` went until v5.29.0.
+
+        For a laundry centre the app asks once per unit: `unit` is the `unitName` (WM
+        or TD) and `applianceType` carries that same name (@1385709-1385760). That is
+        deliberately not done here: the laundry centre is read-only and no entity of
+        its reads a cleaning counter, it would take two requests per appliance, and no
+        dump shows what the cloud answers to either form. To revisit with a dump."""
         url = f"{API_URL}/commands/v1/maintenance-cycle"
-        params = {"macAddress": appliance.mac_address}
+        # No `unit`: see above.
+        params = {"macAddress": appliance.mac_address, "applianceType": appliance.appliance_type}
         async with self._connection.get(url, params=params) as response:
             data = await response.json(content_type=None)
         payload = data.get("payload", {}) if isinstance(data, dict) else {}
+        return payload if isinstance(payload, dict) else {}
+
+    async def load_troubleshooting(self, params: dict[str, str]) -> dict[str, Any]:
+        """The cloud's help text for one appliance error, as the hOn app asks for it.
+
+        `configMicroservice.getTroubleShooting` (apk2 decomp.txt @3366780-3366818):
+        GET `troubleshooting` on the config microservice's versioned endpoint
+        (`microServices.endpoint()`, @502736-502771, i.e. `<API_URL>/config/v1`), with
+        the default `Content-Type` header only and `useAuth` true (@3366813): the
+        signed-in session, no api-key (the http service adds the configuration
+        api-key only when `useAuth` is false, @565303-565328). `params` are the eight
+        query parameters `appliance_errors.troubleshooting_params` builds.
+
+        Returns the response `payload` (the app reads `title` and `steps` from it,
+        @3184331-3184397), or {} when there is none. Errors propagate: the caller
+        decides that a failure means no text.
+        """
+        url = f"{API_URL}/{CONFIG_MICROSERVICE}/v1/troubleshooting"
+        async with self._connection.get(url, params=params) as response:
+            data = await response.json(content_type=None)
+        payload = data.get("payload") if isinstance(data, dict) else None
         return payload if isinstance(payload, dict) else {}
 
     async def load_aws_token(self) -> str:
@@ -506,8 +700,9 @@ class HonApi:
         platform, where the command computes it as the app does -- issue #112).
 
         `program_label`: the programme's name as `attributes.prStr`, which only a
-        washer start carries (issue #112). A favourite's name is the user's own
-        text, so the key is masked in the debug logs (`_redacted_body`).
+        washer, washer-dryer or tumble-dryer start carries (issues #112, #133). A
+        favourite's name is the user's own text, so the key is masked in the debug
+        logs (`_redacted_body`).
         """
         timestamp = _command_timestamp()
         # `dryLevel` reaches the cloud for washer-dryers and tumble dryers only: the
@@ -517,6 +712,13 @@ class HonApi:
         # schema declares it, fixed "0" and mandatory.
         if appliance.appliance_type not in ("WD", "TD") and "dryLevel" in parameters:
             parameters = {k: v for k, v in parameters.items() if k != "dryLevel"}
+        # `waterHard` never rides a program start: the app's send epic deletes it from
+        # every startProgram, whatever the type (apk2 decomp.txt:3477640-3477661), and
+        # sets it through setParameters from its water settings screen. The schema
+        # carries it in the start of a washer-dryer (issue #99) and of one dishwasher
+        # program (issue #106); no official-app body in diagnostics/ has it.
+        if (wire_command or command) == "startProgram" and "waterHard" in parameters:
+            parameters = {k: v for k, v in parameters.items() if k != "waterHard"}
         attributes: dict[str, Any] = {"channel": "mobileApp", "origin": "standardProgram"}
         if energy_label:
             attributes["energyLabel"] = "0" if energy_label is True else energy_label
@@ -545,21 +747,36 @@ class HonApi:
                 json_data = await response.json(content_type=None)
                 payload = json_data.get("payload") if isinstance(json_data, dict) else None
                 if isinstance(payload, dict) and payload.get("resultCode") == "0":
+                    _note_command(appliance, data, "accepted")
+                    _note_sent(appliance, data)
                     return True
                 # The request payload (data) carries macAddress, transactionId (= MAC)
                 # and device.mobileId; the response may echo them too. Log only the
                 # command + resultCode at ERROR (no identity, always emitted), and the
                 # full REDACTED payload/response at DEBUG (gated) for troubleshooting.
                 result_code = payload.get("resultCode") if isinstance(payload, dict) else None
-                _LOGGER.error(
-                    "hOn send_command failed: command=%s resultCode=%s", command, result_code
-                )
+                cloud_error = _cloud_error(payload)
+                _note_command(appliance, data, "rejected", code=result_code, error=cloud_error)
+                if cloud_error is None:
+                    _LOGGER.error(
+                        "hOn send_command failed: command=%s resultCode=%s",
+                        command,
+                        result_code,
+                    )
+                else:
+                    _LOGGER.error(
+                        "hOn send_command failed: command=%s resultCode=%s error=%s",
+                        command,
+                        result_code,
+                        cloud_error,
+                    )
                 _LOGGER.debug(
                     "hOn send_command failed payload (redacted)=%s response=%s",
                     _redacted_body(data),
                     redact_identity(json_data),
                 )
-        except Exception:
+        except Exception as error:
+            _note_command(appliance, data, "raised", error=type(error).__name__)
             # A 5xx never reaches the resultCode branch: the connection raises first
             # (`_intercept`), and the caller logs the error without the body. Issue #99's
             # beta4 500 had to be pinned on `dryTime: null` by inference, because the
@@ -572,6 +789,55 @@ class HonApi:
             )
             raise
         return False
+
+    async def probe_wine_cellar(self, key: str) -> dict[str, Any]:
+        """Read the Virtual Wine Cellar inventory once, for a diagnostics dump (#149).
+
+        Two read-only GETs on the `cellar/v1` microservice the hOn app uses for its
+        bottle list (`transport/cellar.py` gives the endpoints and the evidence).
+        Only shape reductions are returned: the body, which holds the user's wines,
+        is dropped here. Never raises except on cancellation; each call reports its
+        own outcome so one refusal does not hide the other answer.
+        """
+        return {
+            "wines": await self._cellar_read(
+                f"{API_URL}/cellar/v1/{quote(key, safe='')}/wines", wines=True
+            ),
+            "bottles_count": await self._cellar_read(
+                f"{API_URL}/cellar/v1/wines/bottles-count", wines=False
+            ),
+        }
+
+    async def _cellar_read(self, url: str, *, wines: bool) -> dict[str, Any]:
+        status: int | None = None
+        try:
+            async with self._connection.get(url) as response:
+                status = getattr(response, "status", None)
+                body = await response.json(content_type=None)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # noqa: BLE001 - a dump must degrade, never raise
+            return {
+                "outcome": "error",
+                "status": status,
+                "code": getattr(classify(error), "label", None),
+            }
+        result: dict[str, Any] = {
+            # A refusal with a JSON body (a 401 or a 404 the connection passes through)
+            # is not a reading of the inventory; its shape is still kept.
+            "outcome": (
+                "unknown"
+                if type(status) is not int
+                else "ok" if 200 <= status < 300 else "http_error"
+            ),
+            "status": status,
+            # bottles-count is a count: its numbers are the answer. The wine list
+            # keeps types only; its numbers come from wine_list_summary alone.
+            "shape": json_shape(body, numbers=not wines),
+        }
+        if wines:
+            result.update(wine_list_summary(body))
+        return result
 
     async def close(self) -> None:
         await self._connection.close()

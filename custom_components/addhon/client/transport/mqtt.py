@@ -30,11 +30,15 @@ import functools
 import json
 import logging
 import secrets
+import threading
+from datetime import datetime, timezone
 from typing import Any
 
 from awscrt import mqtt5
 from awsiot import mqtt5_client_builder  # type: ignore[import-untyped]
 
+from ..budget import CYCLE_READ, budgeted
+from ..engine.cycle_log import ShadowRow, value_text
 from .device import MOBILE_ID
 from .values import AWS_AUTHORIZER, AWS_ENDPOINT
 from ...command_diagnostics import observe_mqtt_update
@@ -68,6 +72,35 @@ _RECONNECT_AFTER_FAILED_TICKS = 3
 # rebuild failures, so a persistent 5xx from the AWS authorizer is not hammered
 # every tick. Reset to 0 on recovery; never masks (each failure still logs WARNING).
 _RECONNECT_BACKOFF_CAP = 60
+# The read of the context a push at the start or the end of a cycle asks for (issue
+# #130, decisions C2/C3): 3 s after the push, then once more 10 s later if the activity
+# does not show the change yet. Live read on mik's air conditioner, 2026-10-25: the
+# activity opened and closed with the shadow, readable 2 s after the change.
+_CYCLE_READ_DELAY = 3  # seconds
+_CYCLE_READ_RETRY = 10  # seconds
+
+
+def _note_push(log: Any, rows: list, unseeded: list, payload: dict) -> None:
+    """Hand what a push carried to the appliance's cycle log (issue #138).
+
+    Runs on the awscrt thread: the log takes its own lock and does no I/O. Never raises,
+    so a broken log cannot cost the push it describes.
+    """
+    try:
+        log.shadow(
+            "mqtt",
+            rows,
+            cloud_at=payload.get("timestamp"),
+            event_id=payload.get("eventId"),
+            unseeded=unseeded,
+        )
+    except Exception:  # noqa: BLE001 - diagnostics only
+        _LOGGER.debug("MQTT: cycle log failed", exc_info=True)
+
+
+def _utc_now() -> str:
+    """Home Assistant's UTC instant, as the cycle-read record keeps it."""
+    return datetime.now(timezone.utc).isoformat()
 # Consecutive in-place re-subscribe FAILURES (transport reports connected, but the
 # SUBACK keeps stalling) before the watchdog stops retrying the subscribe and escalates
 # to a full _start() rebuild. A half-open socket awscrt still believes is connected, or
@@ -78,6 +111,22 @@ _RECONNECT_BACKOFF_CAP = 60
 # to a full rebuild PROMPTLY -- skipping the _RECONNECT_AFTER_FAILED_TICKS grace wait,
 # since this connection is already known dead. Reset to 0 on ANY successful subscribe.
 _MAX_RESUBSCRIBE_FAILURES = 3
+
+# MQTT 5 CONNACK reason codes that refuse the credentials themselves: 0x86 Bad User
+# Name or Password and 0x87 Not authorized. On the custom authorizer they mean the
+# token the client was signed with is no longer accepted, and every auto-reconnect of
+# awscrt presents that same token again; only a refresh and a rebuild can recover.
+_AUTH_REFUSED_REASON_CODES = frozenset({0x86, 0x87})
+
+
+def _refuses_credentials(data: Any) -> bool:
+    """A connection failure whose CONNACK refused the token (see above)."""
+    connack = getattr(data, "connack_packet", None)
+    code = getattr(connack, "reason_code", None)
+    try:
+        return int(code) in _AUTH_REFUSED_REASON_CODES
+    except (TypeError, ValueError):
+        return False
 
 # Only operational failures are allowed to make the initial MQTT connection
 # polling-only while the watchdog retries. UNKNOWN is deliberately absent: an
@@ -193,7 +242,26 @@ class NativeMqttClient:
         # client we already stopped cannot flip self._connection on the new one (awscrt
         # stop() is asynchronous). See _is_stale_generation.
         self._generation = 0
+        # The connection's token generation the current client was signed with, and,
+        # once the broker refused that token, the generation it refused: the next
+        # rebuild refreshes it first (`_start`). The refresh is the connection's own
+        # single-flighted recovery, so a REST request that already rotated the tokens
+        # is not repeated.
+        self._token_generation: int | None = None
+        self._refused_generation: int | None = None
         self._watchdog_task: asyncio.Task[None] | None = None
+        # The loop `create()` ran on, the session's own, where the reads a push asks for
+        # are run (a push arrives on an awscrt thread); and the read pending or running
+        # for each appliance, by `id()` (see `_ask_cycle_read`).
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._cycle_reads: dict[int, Any] = {}
+        # Set by `stop()` before it cancels those reads, cleared when the client runs
+        # again (`create()`, the watchdog); the lock makes the check and the scheduling
+        # in `_ask_cycle_read` one step against the swap in `stop()`, so a push already
+        # in flight cannot schedule a read stop() never sees (review of PR #139, S3).
+        # Reentrant: a done-callback may run on the thread that holds it.
+        self._stopping = False
+        self._reads_lock = threading.RLock()
 
     @property
     def client(self) -> mqtt5.Client:
@@ -224,6 +292,9 @@ class NativeMqttClient:
                 pass
 
     async def create(self) -> "NativeMqttClient":
+        self._loop = asyncio.get_running_loop()
+        with self._reads_lock:
+            self._stopping = False
         try:
             self._set_setup_phase("mqtt_connect")
             try:
@@ -299,7 +370,104 @@ class NativeMqttClient:
             except Exception as err:  # pragma: no cover - defensive
                 _LOGGER.debug("addhOn: awaiting MQTT watchdog cancel failed: %s", err)
             self._watchdog_task = None
+        with self._reads_lock:
+            self._stopping = True
+            reads, self._cycle_reads = self._cycle_reads, {}
+        for read in reads.values():
+            read.cancel()
         self._stop_client()
+
+    # -- reads a push asks for -------------------------------------------------
+    def _ask_cycle_read(self, appliance: Any, before: Any) -> None:
+        """Read the context soon when a push started or ended a cycle (issue #130).
+
+        Runs on the awscrt thread. The activity that names the running programme comes
+        only with the context, read by the 60 s poll: without this, a cycle started on
+        the panel or from the app stayed unnamed for up to a minute. One appliance's
+        context alone (decision C2), on the session's loop, scheduled from here; a
+        newer edge replaces a read still pending for the same appliance.
+        """
+        edge_of = getattr(appliance, "cycle_edge", None)
+        edge = edge_of(before) if callable(edge_of) else None
+        if edge is None:
+            return
+        if edge == "end" and callable(ask := getattr(appliance, "ask_statistics", None)):
+            # The counters move at the end of a cycle: the next poll reads them
+            # instead of waiting for their 10-minute turn (B7-1).
+            ask()
+        with self._reads_lock:
+            self._schedule_cycle_read(appliance, edge)
+
+    def _schedule_cycle_read(self, appliance: Any, edge: str) -> None:
+        """`_ask_cycle_read`'s scheduling, under `_reads_lock`; nothing once stopping."""
+        loop = self._loop
+        if self._stopping or loop is None or loop.is_closed():
+            return
+        key = id(appliance)
+        if (pending := self._cycle_reads.get(key)) is not None:
+            pending.cancel()
+        record: dict[str, Any] = {"edge": edge, "asked_at": _utc_now(), "reads": []}
+        if callable(note := getattr(appliance, "note_cycle_read", None)):
+            note(record)
+        # The activity open when the push came: at the start, one the cloud has not
+        # replaced yet is the previous cycle's (see `cycle_edge_settled`).
+        before = getattr(appliance, "activity_started", None)
+        coro = self._cycle_read(appliance, edge, record, before)
+        try:
+            future = asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError:
+            # The loop closed between the check and the call: an unload. The poll is
+            # gone too, so there is nothing left to name.
+            coro.close()
+            return
+        self._cycle_reads[key] = future
+
+        def _forget(done: Any) -> None:
+            with self._reads_lock:
+                if self._cycle_reads.get(key) is done:
+                    self._cycle_reads.pop(key, None)
+
+        future.add_done_callback(_forget)
+
+    async def _cycle_read(
+        self, appliance: Any, edge: str, record: dict[str, Any], before: Any = None
+    ) -> None:
+        """Read `appliance`'s context `_CYCLE_READ_DELAY` s after the push, and once more
+        `_CYCLE_READ_RETRY` s later if the activity does not show `edge` yet (decision
+        C3). Each read publishes like a push. Never raises: the poll is still there.
+        `record` (see `HonAppliance.note_cycle_read`) gets each read and the outcome."""
+        try:
+            for delay in (_CYCLE_READ_DELAY, _CYCLE_READ_RETRY):
+                await asyncio.sleep(delay)
+                read: dict[str, Any] = {"at": _utc_now()}
+                record["reads"].append(read)
+                try:
+                    async with budgeted(CYCLE_READ):
+                        # False: an answer older than one already applied (a poll that
+                        # overlapped), dropped by `load_attributes` -- nothing to
+                        # publish, and not a sight of the edge (review of PR #139, S1).
+                        applied = await appliance.update(force=True)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as err:  # noqa: BLE001 - the poll reads it anyway
+                    _LOGGER.debug("MQTT: cycle read failed: %s", type(err).__name__)
+                    read["error"] = type(err).__name__
+                    record["outcome"] = "failed"
+                    return
+                if applied is False:
+                    read["dropped"] = True
+                    continue
+                self._hon.notify()
+                settled = getattr(appliance, "cycle_edge_settled", None)
+                read["settled"] = not callable(settled) or bool(settled(edge, before))
+                if read["settled"]:
+                    record["outcome"] = "settled"
+                    return
+            record["outcome"] = "unsettled"
+        except asyncio.CancelledError:
+            # Replaced by a newer edge, or the client stopped.
+            record["outcome"] = "cancelled"
+            raise
 
     # -- lifecycle callbacks ---------------------------------------------------
     # The callbacks that write self._connection are registered (in _start) bound to the
@@ -348,6 +516,11 @@ class NativeMqttClient:
         # from an old client clearing it.
         self._subscribed_topics_set = set()
         _LOGGER.info("Lifecycle Connection Failure: %s", data)
+        if _refuses_credentials(data):
+            # The watchdog rebuilds on its next tick, without the grace left to the
+            # auto-reconnect: that one would only present the refused token again.
+            self._refused_generation = self._token_generation
+            _LOGGER.info("MQTT: connection refused as unauthorized, refreshing the token")
 
     def _on_link_dropped(
         self, data: "mqtt5.LifecycleDisconnectData", generation: int
@@ -393,21 +566,21 @@ class NativeMqttClient:
         # would be muted and would mask real engine bugs) and drop just this message.
         # State is reconciled at the next HTTP poll, so skipping is safe and idempotent.
         try:
-            # Defensive: appliance not found for this topic -> exit.
-            appliance = next(
-                (a for a in self._appliances if topic in _subscribed_topics(a)),
-                None,
-            )
-            if appliance is None:
+            # Every appliance subscribed to the topic takes the push. The zone clones of a
+            # multi-zone appliance are built from the same list entry, so they share its
+            # topics with the base device (client/session.py), each with its own shadow:
+            # the first match alone left the others, the base among them, to the poll.
+            appliances = [a for a in self._appliances if topic in _subscribed_topics(a)]
+            if not appliances:
                 _LOGGER.debug(
                     "MQTT: topic with no matching appliance: %s", redact_topic(topic)
                 )
                 return
             if topic and topic.startswith("$aws/events/presence/"):
                 # AWS-IoT SESSION presence of OUR MQTT client (clientId-scoped; payload
-                # carries clientId/sessionIdentifier/principalIdentifier). It is matched to
-                # whichever single appliance subscribes the topic but says NOTHING about
-                # that appliance's connectivity. It must NOT arm (connected) NOR clear
+                # carries clientId/sessionIdentifier/principalIdentifier). It is matched to the
+                # appliances that subscribe the topic but says NOTHING about any
+                # appliance's connectivity. It must NOT arm (connected) NOR clear
                 # (disconnected) the appliance's stale-disconnect protection: our client
                 # reconnects/drops on its own schedule, so arming would pin a genuinely
                 # offline appliance online on every reconnect, and clearing would knock a
@@ -424,96 +597,22 @@ class NativeMqttClient:
                 # spurious HA state update and echo the session payload for every client
                 # (re)connect/disconnect.
                 return
-            elif topic and "appliancestatus" in topic:
-                # Realtime traffic is authoritative connectivity evidence (the hOn app
-                # trusts it): mark the appliance connected and remember WHEN, using the
-                # cloud-stamped payload `timestamp` (skew-free vs lastConnEvent), BEFORE
-                # parsing parameters so the liveness is recorded even if a later param is
-                # dirty. mark_realtime_seen is positive-only and never raises.
-                appliance.mark_realtime_seen(payload.get("timestamp"))
-                params = appliance.attributes.get("parameters", {})
-                raw_params = payload.get("parameters")
-                if not isinstance(raw_params, list):
-                    # The cloud may send parameters as null or a non-list; treat as
-                    # empty (dirty data, DEBUG not WARNING) instead of letting it drop
-                    # the whole message at the broad except below.
-                    if raw_params is not None:
-                        _LOGGER.debug(
-                            "MQTT: appliancestatus parameters not a list (%s), skipping",
-                            type(raw_params).__name__,
-                        )
-                    raw_params = []
-                observed_values: dict[str, object] = {}
-                for parameter in raw_params:
-                    # Skip a single malformed element (e.g. a null in the list) so the
-                    # valid parameters in the same batch are still applied (and notify
-                    # still fires), instead of dropping the entire message.
-                    if not isinstance(parameter, dict):
-                        # Log only the TYPE, never the value (CR#4): a malformed element
-                        # is a raw cloud-controlled scalar; a bare MAC/serial would
-                        # bypass redaction (redact_identity is key-based, a pass-through
-                        # for a scalar). Mirrors the non-object-payload / not-a-list
-                        # branches above. The value is not diagnostically useful anyway.
-                        _LOGGER.debug(
-                            "MQTT: skipping non-dict parameter element: type=%s",
-                            type(parameter).__name__,
-                        )
-                        continue
-                    name = parameter.get("parName")
-                    if isinstance(name, str) and "parValue" in parameter:
-                        observed_values[name] = parameter["parValue"]
-                    # Only already-known parameters (seeded by load_attributes). A new
-                    # parName is recovered at the next HTTP poll; creating it here would
-                    # couple this transport module to the engine's HonAttribute.
-                    if name in params:
-                        params[name].update(parameter)
-                normalize = getattr(appliance, "normalize_shadow", None)
-                if callable(normalize):
-                    normalize()
-                appliance.sync_params_to_command("settings")
+            applied = False
+            for appliance in appliances:
                 try:
-                    observe_mqtt_update(appliance, observed_values)
+                    self._apply_push(appliance, topic, payload)
                 except Exception:
-                    # observe_mqtt_update is internally failure-safe, so anything
-                    # escaping is a bug in the diagnostics module rather than bad
-                    # input. Still swallowed, because a broken diagnostic must not
-                    # drop an appliance state update, but no longer silently: with a
-                    # bare pass the correlation could be dead for every command and
-                    # look exactly like a correlation that never matched.
-                    _LOGGER.debug(
-                        "MQTT: command correlation failed", exc_info=True
+                    # One appliance's failure must not cost the others their push.
+                    _LOGGER.warning(
+                        "MQTT: handler failed for one appliance on %s",
+                        redact_topic(topic),
+                        exc_info=True,
                     )
-            elif topic and "disconnected" in topic:
-                _LOGGER.info(
-                    "Disconnected %s: %s",
-                    redact_id(appliance.nick_name),
-                    payload.get("disconnectReason"),
-                )
-                # Device-scoped disconnect (haier/things/<mac>/event/disconnected): the
-                # APPLIANCE itself reports offline -- authoritative. Session-presence
-                # disconnects ($aws/events/presence/...) were already intercepted above, so
-                # this never fires on OUR client's session drop. Route through
-                # mark_realtime_disconnected so it CLEARS the realtime liveness marks too --
-                # otherwise a stale REST lastConnEvent=DISCONNECTED (older than the last
-                # traffic) would resurrect the appliance at the next poll. Falls back to the
-                # plain setter for any appliance object that predates the method.
-                mark = getattr(appliance, "mark_realtime_disconnected", None)
-                if callable(mark):
-                    mark()
-                else:  # pragma: no cover - production appliances have the method
-                    appliance.connection = False
-            elif topic and "connected" in topic:
-                # Device-scoped connect (haier/things/<mac>/event/connected): the appliance
-                # reports online. Session-presence connects ($aws/events/presence/...) were
-                # intercepted above, so this is not OUR client's session event. Keep the
-                # transient behavior (connection True, self-corrected at the next REST poll);
-                # we deliberately do NOT arm the realtime liveness here -- only true
-                # mac-scoped `appliancestatus` traffic records liveness, so a bare connect
-                # event cannot over-extend the stale-disconnect protection window.
-                appliance.connection = True
-                _LOGGER.info("Connected %s", redact_id(appliance.nick_name))
-            elif topic and "discovery" in topic:
-                _LOGGER.info("Discovered %s", redact_id(appliance.nick_name))
+                else:
+                    applied = True
+            if not applied:
+                # Nothing changed anywhere: no state update, as before the loop.
+                return
             self._hon.notify()
             _LOGGER.info("%s - %s", redact_topic(topic), redact_identity(payload))
         except Exception:
@@ -521,6 +620,145 @@ class NativeMqttClient:
             # may raise arbitrary types; we must never let one reach the awscrt thread.
             _LOGGER.warning("MQTT: handler failed on %s", redact_topic(topic), exc_info=True)
             return
+
+    def _apply_push(self, appliance: Any, topic: str, payload: dict) -> None:
+        """Apply one MQTT message to one appliance subscribed to its topic."""
+        if topic and "appliancestatus" in topic:
+            # Realtime traffic is authoritative connectivity evidence (the hOn app
+            # trusts it): mark the appliance connected and remember WHEN, using the
+            # cloud-stamped payload `timestamp` (skew-free vs lastConnEvent), BEFORE
+            # parsing parameters so the liveness is recorded even if a later param is
+            # dirty. mark_realtime_seen is positive-only and never raises.
+            appliance.mark_realtime_seen(payload.get("timestamp"))
+            # The cycle's state before this push: a move into or out of a cycle
+            # asks for a read of the context (see `_ask_cycle_read`).
+            mode_before = getattr(appliance, "mach_mode", None)
+            params = appliance.attributes.get("parameters", {})
+            raw_params = payload.get("parameters")
+            if not isinstance(raw_params, list):
+                # The cloud may send parameters as null or a non-list; treat as
+                # empty (dirty data, DEBUG not WARNING) instead of letting it drop
+                # the whole message at the broad except below.
+                if raw_params is not None:
+                    _LOGGER.debug(
+                        "MQTT: appliancestatus parameters not a list (%s), skipping",
+                        type(raw_params).__name__,
+                    )
+                raw_params = []
+            observed_values: dict[str, object] = {}
+            # Every row of this push, for the cycle log of the followed types (issue
+            # #138): held before and after, whether the shield of our own write
+            # refused it, and the keys the shadow does not hold yet.
+            log = getattr(appliance, "cycle_log", None)
+            rows: list[ShadowRow] = []
+            unseeded: list[str] = []
+            for parameter in raw_params:
+                # Skip a single malformed element (e.g. a null in the list) so the
+                # valid parameters in the same batch are still applied (and notify
+                # still fires), instead of dropping the entire message.
+                if not isinstance(parameter, dict):
+                    # Log only the TYPE, never the value (CR#4): a malformed element
+                    # is a raw cloud-controlled scalar; a bare MAC/serial would
+                    # bypass redaction (redact_identity is key-based, a pass-through
+                    # for a scalar). Mirrors the non-object-payload / not-a-list
+                    # branches above. The value is not diagnostically useful anyway.
+                    _LOGGER.debug(
+                        "MQTT: skipping non-dict parameter element: type=%s",
+                        type(parameter).__name__,
+                    )
+                    continue
+                name = parameter.get("parName")
+                if isinstance(name, str) and "parValue" in parameter:
+                    observed_values[name] = parameter["parValue"]
+                # A numbered option slot the catalog maps to a real name: recorded
+                # for the dump only, never translated (as the app).
+                note_slot = getattr(appliance, "note_pushed_option_slot", None)
+                if isinstance(name, str) and callable(note_slot):
+                    note_slot(name)
+                # A parName the shadow does not hold yet is created from the push,
+                # as the app's shadow does (issue #138): the engine builds it
+                # (`adopt_pushed_parameter`), so this module stays clear of
+                # HonAttribute. A double without that method keeps the old way: the
+                # name waits for the next HTTP poll and the cycle log lists it.
+                if name not in params and isinstance(name, str):
+                    adopt = getattr(appliance, "adopt_pushed_parameter", None)
+                    if callable(adopt):
+                        held = adopt(name, parameter)
+                        params[name] = held
+                        if log is not None:
+                            rows.append(ShadowRow(name, None, value_text(held), True, new=True))
+                        continue
+                if name in params:
+                    held = params[name]
+                    # `value_text`, never `str()`: a value the cloud sent as null or
+                    # a number makes `HonAttribute.__str__` raise, and the push must
+                    # still apply.
+                    before = value_text(held) if log is not None else None
+                    # False only when the shield refused it; a double answers None.
+                    applied = held.update(parameter) is not False
+                    if log is not None:
+                        rows.append(ShadowRow(
+                            name,
+                            before,
+                            value_text(held) if applied else parameter.get("parNewVal"),
+                            applied,
+                            parameter.get("parOldVal"),
+                        ))
+                elif log is not None and isinstance(name, str):
+                    unseeded.append(name)
+            if log is not None:
+                _note_push(log, rows, unseeded, payload)
+            normalize = getattr(appliance, "normalize_shadow", None)
+            if callable(normalize):
+                normalize()
+            appliance.sync_params_to_command("settings")
+            # The fields derived from the parameters (programName above all) follow
+            # the pushed values now, not at the next poll.
+            appliance.derive_attributes()
+            self._ask_cycle_read(appliance, mode_before)
+            try:
+                observe_mqtt_update(appliance, observed_values)
+            except Exception:
+                # observe_mqtt_update is internally failure-safe, so anything
+                # escaping is a bug in the diagnostics module rather than bad
+                # input. Still swallowed, because a broken diagnostic must not
+                # drop an appliance state update, but no longer silently: with a
+                # bare pass the correlation could be dead for every command and
+                # look exactly like a correlation that never matched.
+                _LOGGER.debug(
+                    "MQTT: command correlation failed", exc_info=True
+                )
+        elif topic and "disconnected" in topic:
+            _LOGGER.info(
+                "Disconnected %s: %s",
+                redact_id(appliance.nick_name),
+                payload.get("disconnectReason"),
+            )
+            # Device-scoped disconnect (haier/things/<mac>/event/disconnected): the
+            # APPLIANCE itself reports offline -- authoritative. Session-presence
+            # disconnects ($aws/events/presence/...) were already intercepted above, so
+            # this never fires on OUR client's session drop. Route through
+            # mark_realtime_disconnected so it CLEARS the realtime liveness marks too --
+            # otherwise a stale REST lastConnEvent=DISCONNECTED (older than the last
+            # traffic) would resurrect the appliance at the next poll. Falls back to the
+            # plain setter for any appliance object that predates the method.
+            mark = getattr(appliance, "mark_realtime_disconnected", None)
+            if callable(mark):
+                mark()
+            else:  # pragma: no cover - production appliances have the method
+                appliance.connection = False
+        elif topic and "connected" in topic:
+            # Device-scoped connect (haier/things/<mac>/event/connected): the appliance
+            # reports online. Session-presence connects ($aws/events/presence/...) were
+            # intercepted above, so this is not OUR client's session event. Keep the
+            # transient behavior (connection True, self-corrected at the next REST poll);
+            # we deliberately do NOT arm the realtime liveness here -- only true
+            # mac-scoped `appliancestatus` traffic records liveness, so a bare connect
+            # event cannot over-extend the stale-disconnect protection window.
+            appliance.connection = True
+            _LOGGER.info("Connected %s", redact_id(appliance.nick_name))
+        elif topic and "discovery" in topic:
+            _LOGGER.info("Discovered %s", redact_id(appliance.nick_name))
 
     # -- connection / subscribe / watchdog -------------------------------------
     async def _start(self) -> None:
@@ -552,7 +790,21 @@ class NativeMqttClient:
         # _is_stale_generation).
         self._generation += 1
         generation = self._generation
+        refused = self._refused_generation
+        if refused is not None:
+            await self._api.refresh_after_rejection(refused)
+            if self._api.refresh_generation == refused:
+                # The refresh did not rotate the tokens (token endpoint down, refresh
+                # token consumed): signing again with them would only be refused. The
+                # watchdog backs off and retries; the refusal stays recorded.
+                raise MqttStartupUnavailable(
+                    AWS_TOKEN_FAILED, "token refresh after an MQTT refusal failed"
+                )
+            self._refused_generation = None
         signature = await self._load_aws_signature()
+        # Read after the signature request, which may itself have refreshed the tokens:
+        # this is the generation the id_token below belongs to.
+        self._token_generation = self._api.refresh_generation
         self._client = mqtt5_client_builder.websockets_with_custom_authorizer(
             endpoint=AWS_ENDPOINT,
             auth_authorizer_name=AWS_AUTHORIZER,
@@ -687,6 +939,9 @@ class NativeMqttClient:
             await self._subscribe(appliance)
 
     async def _start_watchdog(self) -> None:
+        # The deferred start (create() stopped, the watchdog retries) runs again.
+        with self._reads_lock:
+            self._stopping = False
         if not self._watchdog_task or self._watchdog_task.done():
             self._watchdog_task = asyncio.create_task(self._watchdog())
 
@@ -775,12 +1030,12 @@ class NativeMqttClient:
                 # Not connected (or re-subscribe escalated to a rebuild): sustained
                 # downtime only forces a rebuild. Give awscrt's own auto-reconnect a
                 # chance first (see _RECONNECT_AFTER_FAILED_TICKS) -- but an escalation
-                # (blackout cap reached) skips the wait, the connection is already known
-                # dead.
+                # (blackout cap reached, or the broker refused the token) skips the wait,
+                # the connection is already known dead.
                 escalated = (
                     self._connection
                     and resubscribe_failures >= _MAX_RESUBSCRIBE_FAILURES
-                )
+                ) or self._refused_generation is not None
                 if not escalated:
                     failed_ticks += 1
                     if failed_ticks < _RECONNECT_AFTER_FAILED_TICKS:

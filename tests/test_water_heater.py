@@ -465,6 +465,22 @@ class ReadStateTest(unittest.TestCase):
         self.assertEqual(entity.current_temperature, 48.0)
         self.assertEqual(entity.target_temperature, 55.0)
 
+    def test_both_temperature_apis_read_the_same(self) -> None:
+        # HA 2026.12 warns about a class that provides only the plain names; one that
+        # provides both is served from the native ones (migrate_deprecated_entity_members).
+        entity = _one()[0][0]
+        self.assertEqual(entity.native_current_temperature, entity.current_temperature)
+        self.assertEqual(entity.native_target_temperature, entity.target_temperature)
+        self.assertEqual(entity._attr_native_temperature_unit, entity._attr_temperature_unit)
+        members = vars(type(entity))
+        for old, native in (
+            ("_attr_temperature_unit", "_attr_native_temperature_unit"),
+            ("current_temperature", "native_current_temperature"),
+            ("target_temperature", "native_target_temperature"),
+        ):
+            self.assertIn(old, members)
+            self.assertIn(native, members)
+
     def test_non_numeric_temperature_is_unknown(self) -> None:
         added, _ = _one(attributes=_attrs(temp="--"))
         self.assertIsNone(added[0].current_temperature)

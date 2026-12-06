@@ -65,6 +65,18 @@ def _install_package_stubs() -> None:
         binary_mod, "BinarySensorEntity", type("BinarySensorEntity", (), {})
     )
     components.binary_sensor = binary_mod
+    date_mod = _mod("homeassistant.components.date")
+    date_mod.DateEntity = getattr(date_mod, "DateEntity", type("DateEntity", (), {}))
+    components.date = date_mod
+    # The sterilization time (block 5) and the vacation clear button: entity bases only.
+    time_mod = _mod("homeassistant.components.time")
+    time_mod.TimeEntity = getattr(time_mod, "TimeEntity", type("TimeEntity", (), {}))
+    components.time = time_mod
+    button_mod = _mod("homeassistant.components.button")
+    button_mod.ButtonEntity = getattr(
+        button_mod, "ButtonEntity", type("ButtonEntity", (), {})
+    )
+    components.button = button_mod
     const = _mod("homeassistant.const")
     const.UnitOfEnergy = getattr(
         const, "UnitOfEnergy", type("UnitOfEnergy", (), {"KILO_WATT_HOUR": "kWh"})
@@ -185,12 +197,17 @@ class EcoDaysTest(unittest.TestCase):
     def test_monday_to_friday(self) -> None:
         self.assertEqual(hpwh._hex_to_days("1f"), (1, 5))
 
-    def test_single_days_match_their_padded_byte_only(self) -> None:
+    def test_single_days_match_padded_or_not(self) -> None:
         self.assertEqual(hpwh._hex_to_days("01"), (1, 1))
         self.assertEqual(hpwh._hex_to_days("40"), (0, 0))
-        # The app's own write path can produce "1" for Monday alone; its read path
-        # does not recognise it, and neither does this one.
-        self.assertIsNone(hpwh._hex_to_days("1"))
+        # The app's own write path, and `set_eco_schedule` after it, write "1" for
+        # Monday alone; the app's read path does not recognise it. Here it does
+        # (PR #121 review, decision of 2026-10-06): a deliberate divergence.
+        self.assertEqual(hpwh._hex_to_days("1"), (1, 1))
+        self.assertEqual(hpwh._hex_to_days("2"), (2, 2))
+        self.assertEqual(hpwh._hex_to_days("8"), (4, 4))
+        # Not a single day: a range spelled in one digit is read as before.
+        self.assertEqual(hpwh._hex_to_days("3"), (1, 2))
 
     def test_a_non_contiguous_set_has_no_range(self) -> None:
         self.assertIsNone(hpwh._hex_to_days("05"))  # Monday + Wednesday
@@ -263,6 +280,17 @@ class ScheduleWindowTest(unittest.TestCase):
             opp1EcoStartTime1="07:00", opp1EcoEndTime1="08:00",
         )
         self.assertEqual(_window(attributes, MONDAY), ("07:00", "08:00"))
+
+    def test_the_unpadded_monday_mask_written_by_the_service_is_a_mask_day(self) -> None:
+        # `set_eco_schedule` writes days ["mon"] as "1", like the app (PR #121 review).
+        attributes = _attrs(
+            offPeakPeriodScheme=0,
+            opp1EcoDays="1",
+            opp2EcoStartTime1="04:00", opp2EcoEndTime1="05:00",
+            opp1EcoStartTime1="07:00", opp1EcoEndTime1="08:00",
+        )
+        self.assertEqual(_window(attributes, MONDAY), ("04:00", "05:00"))
+        self.assertEqual(_window(attributes, SATURDAY), ("07:00", "08:00"))
 
     def test_a_zero_day_mask_means_no_schedule(self) -> None:
         attributes = _attrs(opp1EcoDays="0", opp2EcoStartTime1="04:00", opp2EcoEndTime1="05:00")
@@ -490,6 +518,158 @@ class ControlRulesTest(unittest.TestCase):
             self.assertTrue(hpwh.controls_supported(series), series)
 
 
+# The schedule and vacation values the #115 HP150M8-9 really published (addhOn
+# 5.25.0 diagnostics, 2026-09-29): one window 00:15-23:45 every day, dates cleared.
+_ISSUE115 = {
+    "machMode": 2,
+    "offPeakPeriodScheme": 1,
+    "opp1EcoDays": "7F",
+    "opp2EcoStartTime1": "00:15",
+    "opp2EcoEndTime1": "23:45",
+    "vacStartDate": "2000-01-01",
+    "vacEndDate": "2000-01-01",
+    "sterilizationTime": "15:00",
+}
+
+
+class VacationTest(unittest.TestCase):
+    """`isVacModeActive` (apk2 decomp.txt:2334140-2334188), both branches."""
+
+    def _active(self, series: str | None = "m8", **overrides) -> bool:
+        return hpwh.vacation_active(mapping_getter(_attrs(**overrides)), series)
+
+    def test_plain_series_need_the_mode_and_both_dates(self) -> None:
+        dates = {"vacStartDate": "2026-10-10", "vacEndDate": "2026-10-20"}
+        self.assertTrue(self._active(machMode=4, **dates))
+        self.assertTrue(self._active(machMode="4", **dates))
+        self.assertFalse(self._active(machMode=1, **dates))
+
+    def test_plain_series_read_cleared_dates_as_no_vacation(self) -> None:
+        for cleared in ("2000-01-01", ""):
+            with self.subTest(cleared=cleared):
+                self.assertFalse(
+                    self._active(machMode=4, vacStartDate=cleared, vacEndDate="2026-10-20")
+                )
+                self.assertFalse(
+                    self._active(machMode=4, vacStartDate="2026-10-10", vacEndDate=cleared)
+                )
+
+    def test_the_113_placeholder_is_not_a_cleared_date_for_the_app(self) -> None:
+        # The #113 HP110M8-9 publishes "0000-00-00". The app compares with '' and
+        # '2000-01-01' only, so with machMode 4 it reads as a vacation under way.
+        self.assertTrue(self._active(machMode=4))
+        self.assertFalse(self._active(machMode=1))
+
+    def test_the_other_series_read_the_mode_alone(self) -> None:
+        for series in ("m7b", "M8B", " m11 "):
+            with self.subTest(series=series):
+                self.assertTrue(
+                    self._active(series, machMode=4, vacStartDate="2000-01-01",
+                                 vacEndDate="2000-01-01")
+                )
+                self.assertFalse(self._active(series, machMode=1))
+
+    def test_an_unknown_or_missing_series_takes_the_plain_branch(self) -> None:
+        cleared = {"vacStartDate": "2000-01-01", "vacEndDate": "2000-01-01"}
+        self.assertFalse(self._active(None, machMode=4, **cleared))
+        self.assertFalse(self._active("x9", machMode=4, **cleared))
+
+
+class VacationDateTest(unittest.TestCase):
+    """`vacStartDate` / `vacEndDate` as calendar dates."""
+
+    def test_a_set_date(self) -> None:
+        from datetime import date
+
+        self.assertEqual(hpwh.vacation_date("2026-10-10"), date(2026, 10, 10))
+
+    def test_cleared_missing_and_unparsable_dates_are_none(self) -> None:
+        for raw in ("2000-01-01", "", None, "0000-00-00", "2026-02-30", "10/10/2026", 0):
+            self.assertIsNone(hpwh.vacation_date(raw), raw)
+
+
+class SterilizationClockTest(unittest.TestCase):
+    """`sterilizationTime`: the app writes it without leading zeros ("15:0")."""
+
+    def test_read_with_or_without_padding(self) -> None:
+        from datetime import time
+
+        for raw, clock in (("15:0", time(15, 0)), ("2:0", time(2, 0)),
+                           ("7:30", time(7, 30)), ("15:00", time(15, 0)),
+                           ("00:00", time(0, 0))):
+            self.assertEqual(hpwh.sterilization_clock(raw), clock, raw)
+
+    def test_missing_or_not_a_time_is_none(self) -> None:
+        for raw in (None, "", "abc", "24:00", "12:60", "12", "1:2:3", 15):
+            self.assertIsNone(hpwh.sterilization_clock(raw), raw)
+
+    def test_written_back_unpadded_like_the_app(self) -> None:
+        # `String(hours + ':' + minutes)` (apk2 decomp.txt:4592323-4592332).
+        from datetime import time
+
+        for clock, text in ((time(15, 0), "15:0"), (time(2, 0), "2:0"),
+                            (time(3, 30), "3:30"), (time(0, 45), "0:45")):
+            self.assertEqual(hpwh.clock_text(clock), text, clock)
+
+
+class EcoWindowTest(unittest.TestCase):
+    """The eco-window sensor: `schedule_window` as text, the raw schedule as attributes."""
+
+    def test_the_115_window_is_current_at_night(self) -> None:
+        get = mapping_getter(_attrs(**_ISSUE115))
+        self.assertEqual(hpwh.eco_window_text(get, _at(3, 0), "m8"), "00:15\u201323:45")
+
+    def test_no_window_set_is_none(self) -> None:
+        self.assertIsNone(hpwh.eco_window_text(mapping_getter(_attrs()), MONDAY, "m8"))
+
+    def test_the_other_series_are_unknown(self) -> None:
+        get = mapping_getter(_attrs(**_ISSUE115))
+        self.assertIsNone(hpwh.eco_window_text(get, _at(3, 0), "m8b"))
+
+    def test_the_attributes_of_the_115_schedule(self) -> None:
+        self.assertEqual(
+            hpwh.eco_window_attributes(mapping_getter(_attrs(**_ISSUE115))),
+            {
+                "opp1_windows": [],
+                "opp2_windows": ["00:15\u201323:45"],
+                "off_peak_period_scheme": "1",
+                "opp1_eco_days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+            },
+        )
+
+    def test_every_non_empty_slot_of_both_groups_in_order(self) -> None:
+        attributes = _attrs(
+            offPeakPeriodScheme=0,
+            opp1EcoDays="1F",
+            opp1EcoStartTime1="06:00", opp1EcoEndTime1="08:00",
+            opp1EcoStartTime3="00:00", opp1EcoEndTime3="05:00",
+            opp2EcoStartTime2="22:00", opp2EcoEndTime2="23:30",
+        )
+        result = hpwh.eco_window_attributes(mapping_getter(attributes))
+        self.assertEqual(result["opp1_windows"], ["06:00\u201308:00", "00:00\u201305:00"])
+        self.assertEqual(result["opp2_windows"], ["22:00\u201323:30"])
+        self.assertEqual(result["off_peak_period_scheme"], "0")
+        self.assertEqual(result["opp1_eco_days"], ["mon", "tue", "wed", "thu", "fri"])
+
+    def test_the_day_mask_is_read_bit_by_bit(self) -> None:
+        for mask, days in (("60", ["sat", "sun"]), ("01", ["mon"]), ("1", ["mon"]),
+                           ("05", ["mon", "wed"]), ("00", [])):
+            self.assertEqual(hpwh.eco_days(mask), days, mask)
+
+    def test_an_unreadable_day_mask_is_none(self) -> None:
+        for mask in (None, "", "zz", "80", "FF"):
+            self.assertIsNone(hpwh.eco_days(mask), mask)
+
+    def test_the_diagnostics_tuples_name_what_the_helpers_read(self) -> None:
+        self.assertEqual(
+            set(hpwh.HPWH_ECO_WINDOW_ATTRS),
+            {"offPeakPeriodScheme", "opp1EcoDays", *hpwh._WINDOW_KEYS},
+        )
+        self.assertEqual(
+            hpwh.HPWH_VACATION_ATTRS, ("machMode", "vacStartDate", "vacEndDate")
+        )
+
+
 class _Coordinator:
     def __init__(self, data: dict) -> None:
         self.data = data
@@ -509,9 +689,11 @@ class _Entry:
         self.options: dict = {}
 
 
-def _data() -> dict:
+def _data(series: str | None = None) -> dict:
     fixture = _fixture()
-    appliance = types.SimpleNamespace(model_attributes={"series": fixture["series"]})
+    appliance = types.SimpleNamespace(
+        model_attributes={"series": series or fixture["series"]}
+    )
     return {
         "hw-1": {
             "type": fixture["type"],
@@ -523,10 +705,10 @@ def _data() -> dict:
     }
 
 
-async def _build(platform) -> list:
+async def _build(platform, data: dict | None = None) -> list:
     from custom_components.addhon.const import DOMAIN
 
-    coordinator = _Coordinator(_data())
+    coordinator = _Coordinator(data if data is not None else _data())
     hass = _Hass({DOMAIN: {"entry-1": {"coordinator": coordinator, "client": None}}})
     added: list = []
     await platform.async_setup_entry(hass, _Entry(), added.extend)
@@ -541,6 +723,8 @@ class HeatPumpEntitiesTest(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch.object(
             sensor.HonHeatPumpStateSensor, "_now", staticmethod(lambda: MONDAY)
+        ), mock.patch.object(
+            sensor.HonHeatPumpEcoWindowSensor, "_now", staticmethod(lambda: MONDAY)
         ):
             entities = {e._attr_unique_id: e for e in await _build(sensor)}
             values = {key: entity.native_value for key, entity in entities.items()}
@@ -571,6 +755,384 @@ class HeatPumpEntitiesTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("hw-1_hot_water_level", keys)
         self.assertNotIn("hw-1_heat_pump_state", keys)
         self.assertIn("hw-1_water_temp", keys)
+
+
+def _vacation(data: dict, **overrides) -> dict:
+    data["hw-1"]["attributes"].update(
+        {"machMode": 4, "vacStartDate": "2026-10-10", "vacEndDate": "2026-10-20"}
+    )
+    data["hw-1"]["attributes"].update(overrides)
+    return data
+
+
+ENERGY = REPO_ROOT / "tests" / "fixtures" / "hw_energy" / "series.json"
+CP, EC, HEAT = "energyConsumptionYearCp", "energyConsumptionYearEc", "accumulatedHeatYear"
+# Entity key -> the series it counts.
+ENERGY_KEYS = {
+    "total_energy": (CP, EC),
+    "compressor_energy": (CP,),
+    "heater_energy": (EC,),
+    "heat_produced": (HEAT,),
+}
+
+
+def _snapshot(name: str) -> dict:
+    return dict(json.loads(ENERGY.read_text(encoding="utf-8"))["snapshots"][name]["attributes"])
+
+
+def _ha_counted(states) -> float:
+    """kWh Home Assistant's long-term statistics add up for a TOTAL sensor.
+
+    The rule of `sensor/recorder.py` for `state_class: total` without `last_reset`,
+    identical in 2024.12.0 and 2026.9.4: a state that is not a number is skipped,
+    the first number is the zero point, and every later number adds its difference
+    to the previous one, negative included.
+    """
+    total, previous = 0.0, None
+    for state in states:
+        if isinstance(state, bool) or not isinstance(state, (int, float)):
+            continue
+        if previous is not None:
+            total += state - previous
+        previous = state
+    return total
+
+
+class YearWindowTest(unittest.TestCase):
+    """A `...Year...` series: five yearly totals, oldest first, current year last."""
+
+    def test_the_reporters_series(self) -> None:
+        for name, expected in (
+            ("113_2026-09-27", {CP: (0, 0, 0, 47, 72), EC: (0, 0, 0, 1, 15),
+                                HEAT: (0, 0, 0, 338, 440)}),
+            ("115_2026-09-29", {CP: (0, 0, 0, 215, 581), EC: (0, 0, 0, 100, 42),
+                                HEAT: (0, 0, 0, 818, 2496)}),
+            ("115_2026-10-03", {CP: (0, 0, 0, 215, 586), EC: (0, 0, 0, 100, 42),
+                                HEAT: (0, 0, 0, 818, 2519)}),
+        ):
+            attributes = _snapshot(name)
+            for series, window in expected.items():
+                self.assertEqual(hpwh.year_window(attributes[series]), window, (name, series))
+
+    def test_anything_but_five_finite_non_negative_numbers_is_none(self) -> None:
+        # None, never 0: a 0 published to a counter is a restart of the meter.
+        for raw in (
+            None, "", "0;0;0;215", "0;0;0;215;581;0", "0;0;0;215;581;",
+            "0;0;0;215;x", "0;0;0;215;-1", "0;0;0;215;nan", "0;0;0;215;inf",
+            "0;0;0;215;5,5", "0,0,0,215,581", 581, 0, ["0", "0", "0", "215", "581"],
+        ):
+            self.assertIsNone(hpwh.year_window(raw), raw)
+
+    def test_the_whole_series_at_zero_is_not_a_reading(self) -> None:
+        # Doc 5 §7: the strict reader drops it, so a transient 0;0;0;0;0 never
+        # reaches a counter (scenario S2).
+        self.assertIsNone(hpwh.year_window("0;0;0;0;0"))
+
+    def test_decimals_are_kept(self) -> None:
+        self.assertEqual(hpwh.year_window("0;0;0;1.5;2.25"), (0.0, 0.0, 0.0, 1.5, 2.25))
+
+
+class YearWindowsTest(unittest.TestCase):
+    """The three series of one shadow, read together: when five zeros are a reading."""
+
+    @staticmethod
+    def _read(**series) -> dict:
+        return hpwh.year_windows(mapping_getter(series))
+
+    def test_five_zeros_are_a_reading_when_a_sibling_is_not_zero(self) -> None:
+        # A backup element that has not run in five years: a real zero.
+        windows = self._read(
+            energyConsumptionYearCp="0;0;0;215;581", energyConsumptionYearEc="0;0;0;0;0",
+            accumulatedHeatYear="0;0;0;818;2496",
+        )
+        self.assertEqual(
+            windows,
+            {CP: (0, 0, 0, 215, 581), EC: (0.0,) * 5, HEAT: (0, 0, 0, 818, 2496)},
+        )
+
+    def test_all_three_at_zero_together_is_no_reading(self) -> None:
+        zeros = "0;0;0;0;0"
+        windows = self._read(
+            energyConsumptionYearCp=zeros, energyConsumptionYearEc=zeros,
+            accumulatedHeatYear=zeros,
+        )
+        self.assertEqual(windows, {CP: None, EC: None, HEAT: None})
+
+    def test_only_a_readable_sibling_with_a_non_zero_slot_counts(self) -> None:
+        for siblings in (
+            {},
+            {"energyConsumptionYearCp": "0;0;0;215"},
+            {"energyConsumptionYearCp": "0;0;0;0;0", "accumulatedHeatYear": "garbage"},
+        ):
+            windows = self._read(energyConsumptionYearEc="0;0;0;0;0", **siblings)
+            self.assertIsNone(windows[EC], siblings)
+        windows = self._read(
+            energyConsumptionYearEc="0;0;0;0;0", accumulatedHeatYear="0;0;0;0;1"
+        )
+        self.assertEqual(windows[EC], (0.0,) * 5)
+
+    def test_the_series_alone_still_reads_five_zeros_as_nothing(self) -> None:
+        self.assertIsNone(hpwh.year_window("0;0;0;0;0"))
+        self.assertEqual(hpwh.year_window("0;0;0;0;0", zeros=True), (0.0,) * 5)
+        self.assertIsNone(hpwh.year_window("0;0;0;0", zeros=True))
+
+
+class DeviceYearTest(unittest.TestCase):
+    def test_the_year_of_the_appliance_date(self) -> None:
+        self.assertEqual(hpwh.device_year("2026-09-30"), 2026)
+        self.assertEqual(hpwh.device_year(" 2027-01-01 "), 2027)
+
+    def test_anything_but_a_calendar_date_is_none(self) -> None:
+        for raw in (None, "", "0000-00-00", "2026-13-01", "2026", "garbage", 2026):
+            self.assertIsNone(hpwh.device_year(raw), raw)
+
+
+class YearStepTest(unittest.TestCase):
+    """The guard: which reading may move a counter, and by how much."""
+
+    REF = hpwh.YearRef((0.0, 0.0, 0.0, 818.0, 2496.0), 2026)  # #115's heat, 2026-09-29
+
+    def _step(self, raw: str, year: int | None = 2026, ref=None):
+        return hpwh.year_step(self.REF if ref is None else ref, hpwh.year_window(raw), year)
+
+    def test_the_first_reading_is_the_reference_and_gains_nothing(self) -> None:
+        ref, gained, accepted = hpwh.year_step(
+            hpwh.YearRef(), hpwh.year_window("0;0;0;818;2496"), 2026
+        )
+        self.assertEqual((ref, gained, accepted), (self.REF, 0.0, True))
+
+    def test_growth_and_no_change(self) -> None:
+        ref, gained, accepted = self._step("0;0;0;818;2499")
+        self.assertEqual((ref.window[-1], ref.year, gained, accepted), (2499.0, 2026, 3.0, True))
+        self.assertEqual(self._step("0;0;0;818;2496"), (self.REF, 0.0, True))
+
+    def test_the_new_year_slide(self) -> None:
+        # What all three m8 that crossed 2025 -> 2026 show as an outcome.
+        ref, gained, accepted = self._step("0;0;818;2496;0")
+        self.assertEqual((ref.year, gained, accepted), (2027, 0.0, True))
+        # The old year's last kWh may arrive together with the slide.
+        ref, gained, accepted = self._step("0;0;818;2497;2")
+        self.assertEqual((gained, accepted), (3.0, True))
+
+    def test_a_slide_before_the_date_still_moves_the_reference_year(self) -> None:
+        # Doc 5 §6, S5: the series slides while the appliance date is still December.
+        ref, _gained, _accepted = self._step("0;0;818;2496;0", year=2026)
+        self.assertEqual(ref.year, 2027)
+        ref, _gained, _accepted = self._step("0;0;818;2496;0", year=None)
+        self.assertEqual(ref.year, 2027)
+
+    def test_a_restart_in_place_needs_a_later_appliance_year(self) -> None:
+        # S6: no slide, the current year restarts from 0 together with `date`.
+        ref, gained, accepted = self._step("0;0;0;818;4", year=2027)
+        self.assertEqual((ref.window[-1], ref.year, gained, accepted), (4.0, 2027, 4.0, True))
+        # S6b: the same drop one message before `date` changes is held.
+        self.assertEqual(self._step("0;0;0;818;0", year=2026), (self.REF, 0.0, False))
+        self.assertEqual(self._step("0;0;0;818;0", year=None), (self.REF, 0.0, False))
+
+    def test_every_other_drop_is_refused(self) -> None:
+        for raw in (
+            "0;0;0;818;0",     # S3: the current year alone at zero for one message
+            "0;0;0;818;2490",  # an older value coming back
+            "0;0;818;2495;0",  # a slide whose old year lost a kWh
+            "0;818;2496;0;0",  # two years at once
+        ):
+            self.assertEqual(self._step(raw), (self.REF, 0.0, False), raw)
+
+    def test_an_unreadable_series_leaves_the_reference(self) -> None:
+        self.assertEqual(hpwh.year_step(self.REF, None, 2027), (self.REF, 0.0, False))
+
+    def test_an_unknown_reference_year_is_filled_in(self) -> None:
+        ref = hpwh.YearRef(self.REF.window, None)
+        new, gained, accepted = hpwh.year_step(ref, hpwh.year_window("0;0;0;818;2497"), 2026)
+        self.assertEqual((new.year, gained, accepted), (2026, 1.0, True))
+
+    AFTER = hpwh.YearRef((0.0, 0.0, 818.0, 2496.0, 3.0), 2027)  # #115's heat, slid
+
+    def test_a_series_from_before_the_slide_is_refused(self) -> None:
+        # A pre-new-year series coming back after the slide is a RISE of the last
+        # slot, and was worth +2493 kWh of heat on #115. Its shape gives it away: the
+        # reference moved one slot to the right, the last slot no higher than the
+        # reference's last year. With the appliance date, without it, or with the
+        # date of before the new year coming back with it.
+        for year in (2027, None, 2026):
+            self.assertEqual(
+                self._step("0;0;0;818;2496", year=year, ref=self.AFTER),
+                (self.AFTER, 0.0, False),
+                year,
+            )
+        # An older state of the same year, too.
+        self.assertEqual(
+            self._step("0;0;0;818;2490", year=2027, ref=self.AFTER), (self.AFTER, 0.0, False)
+        )
+
+    def test_a_date_before_the_reference_year_refuses_any_change(self) -> None:
+        # Not the shape above, but the appliance says it is still last year.
+        self.assertEqual(
+            self._step("0;0;818;2496;5", year=2026, ref=self.AFTER), (self.AFTER, 0.0, False)
+        )
+        # The same series once the date has turned is growth.
+        ref, gained, accepted = self._step("0;0;818;2496;5", year=2027, ref=self.AFTER)
+        self.assertEqual((ref.window[-1], gained, accepted), (5.0, 2.0, True))
+        # An unchanged series is no change, whatever the date: the poll re-reads it
+        # between a slide and the date that follows it.
+        self.assertEqual(
+            self._step("0;0;818;2496;3", year=2026, ref=self.AFTER), (self.AFTER, 0.0, True)
+        )
+
+    def test_the_slide_and_the_growth_after_it_are_not_taken_for_it(self) -> None:
+        ref, gained, accepted = self._step("0;0;818;2496;0", year=2027)
+        self.assertEqual((ref.year, gained, accepted), (2027, 0.0, True))
+        ref, gained, accepted = hpwh.year_step(ref, hpwh.year_window("0;0;818;2496;7"), 2027)
+        self.assertEqual((ref.window[-1], gained, accepted), (7.0, 7.0, True))
+        # A first-year appliance: its closed years are all zero, like the reference
+        # shifted right, but growth leaves them as they are.
+        first = hpwh.YearRef((0.0, 0.0, 0.0, 0.0, 5.0), 2026)
+        _ref, gained, accepted = hpwh.year_step(first, hpwh.year_window("0;0;0;0;6"), 2026)
+        self.assertEqual((gained, accepted), (1.0, True))
+
+    def test_a_reference_of_zeros_grows_in_place(self) -> None:
+        # An element that never ran: the first kWh is this year's, not a slide.
+        zeros = hpwh.YearRef((0.0,) * 5, 2026)
+        ref, gained, accepted = hpwh.year_step(zeros, hpwh.year_window("0;0;0;0;1"), 2026)
+        self.assertEqual((ref.year, gained, accepted), (2026, 1.0, True))
+        zero = hpwh.year_window("0;0;0;0;0", zeros=True)
+        self.assertEqual(hpwh.year_step(zeros, zero, 2026), (zeros, 0.0, True))
+
+
+class LifetimeTest(unittest.TestCase):
+    """One counter: seeded with the app's five-year total, then accepted gains only."""
+
+    def test_the_seed_is_the_five_year_total(self) -> None:
+        # The app's years tab: `getTotalWh` over all five slots (decomp.txt:2996797-2996819).
+        state = hpwh.lifetime_step(
+            hpwh.Lifetime(), hpwh.year_window("0;0;0;215;581"), 2026, now=0.0
+        )
+        self.assertEqual((state.seed, state.total), (796.0, 796.0))
+        self.assertEqual(state.ref, hpwh.YearRef((0.0, 0.0, 0.0, 215.0, 581.0), 2026))
+
+    def test_nothing_before_a_readable_series(self) -> None:
+        state = hpwh.lifetime_step(hpwh.Lifetime(), None, 2026, now=0.0)
+        self.assertEqual(state, hpwh.Lifetime())
+        self.assertIsNone(hpwh.lifetime_as_dict(state))
+
+    def test_gains_add_up_and_a_drop_is_held(self) -> None:
+        state = hpwh.Lifetime()
+        for raw in ("0;0;0;215;581", "0;0;0;215;585", "0;0;0;215;0", "0;0;0;215;0",
+                    "0;0;0;215;586"):
+            state = hpwh.lifetime_step(state, hpwh.year_window(raw), 2026, now=0.0)
+        self.assertEqual(state.total, 801.0)
+        self.assertFalse(state.holding)
+        # The drop is remembered, counted once though it was read twice.
+        self.assertEqual(state.refused, (0.0, 0.0, 0.0, 215.0, 0.0))
+        self.assertEqual(state.refusals, 1)
+
+    def test_the_same_drop_coming_back_is_counted_again(self) -> None:
+        state = hpwh.Lifetime()
+        for raw in ("0;0;0;215;581", "0;0;0;215;0", "0;0;0;215;581", "0;0;0;215;0"):
+            state = hpwh.lifetime_step(state, hpwh.year_window(raw), 2026, now=0.0)
+        self.assertEqual((state.total, state.holding, state.refusals), (796.0, True, 2))
+
+    ZEROS = (0.0,) * 5
+    REAL = (0.0, 0.0, 0.0, 100.0, 42.0)  # #115's element
+
+    HOUR = 3600.0
+
+    def _run(self, *readings) -> "hpwh.Lifetime":
+        """`readings` are (window, monotonic seconds) pairs."""
+        state = hpwh.Lifetime()
+        for window, now in readings:
+            state = hpwh.lifetime_step(state, window, 2026, now=now)
+        return state
+
+    def test_five_zeros_seed_only_after_an_hour_without_a_break(self) -> None:
+        zeros, t0 = self.ZEROS, 500.0
+        self.assertIsNone(self._run((zeros, t0)).total)
+        self.assertIsNone(self._run((zeros, t0), (zeros, t0 + 59 * 60)).total)
+        state = self._run((zeros, t0), (zeros, t0 + 1800), (zeros, t0 + self.HOUR))
+        self.assertEqual((state.seed, state.total, state.ref.window), (0.0, 0.0, zeros))
+        # The hour is measured from the first zero, not counted in readings: a poll
+        # every ten seconds for 59 minutes is still no seed.
+        many = [(zeros, t0 + 10 * i) for i in range(355)]
+        self.assertIsNone(self._run(*many).total)
+
+    def test_a_single_zero_before_the_real_series_is_no_seed(self) -> None:
+        state = self._run((self.ZEROS, 0.0), (self.REAL, 60.0))
+        self.assertEqual((state.seed, state.total, state.refusals), (142.0, 142.0, 0))
+
+    def test_zero_for_half_an_hour_then_the_real_series(self) -> None:
+        state = self._run((self.ZEROS, 0.0), (self.ZEROS, 1800.0), (self.REAL, 1860.0))
+        self.assertEqual((state.seed, state.total, state.refusals), (142.0, 142.0, 0))
+
+    def test_a_series_that_is_not_zero_in_between_seeds_at_once(self) -> None:
+        # The real series is the seed, and the zero after it, an hour after the
+        # first one, is a refused drop: the clock does not run past a seed.
+        state = self._run(
+            (self.ZEROS, 0.0), (self.ZEROS, 1800.0), (self.REAL, 1860.0),
+            (self.ZEROS, self.HOUR + 100),
+        )
+        self.assertEqual((state.seed, state.total, state.refusals), (142.0, 142.0, 1))
+
+    def test_an_unreadable_series_neither_counts_nor_resets(self) -> None:
+        zeros = self.ZEROS
+        self.assertIsNone(self._run((zeros, 0.0), (None, 1800.0), (zeros, 3599.0)).total)
+        self.assertEqual(
+            self._run((zeros, 0.0), (None, 1800.0), (zeros, self.HOUR)).total, 0.0
+        )
+
+    def test_after_the_seed_five_zeros_are_judged_at_once(self) -> None:
+        # The rule is for the seed only: once seeded, the counter grows from zeros
+        # at the first reading, as before.
+        state = self._run(
+            (self.ZEROS, 0.0), (self.ZEROS, self.HOUR), ((0.0, 0.0, 0.0, 0.0, 1.0), 3601.0)
+        )
+        self.assertEqual(state.total, 1.0)
+
+    def test_the_timer_is_not_part_of_the_restore_record(self) -> None:
+        self.assertIsNone(hpwh.lifetime_as_dict(self._run((self.ZEROS, 0.0))))
+        seeded = self._run((self.ZEROS, 0.0), (self.ZEROS, self.HOUR))
+        record = hpwh.lifetime_as_dict(seeded)
+        self.assertNotIn("zero_since", record)
+        self.assertIsNone(hpwh.lifetime_from_dict(record).zero_since)
+
+    def test_the_restore_record_round_trips(self) -> None:
+        state = hpwh.Lifetime()
+        for raw in ("0;0;0;215;581", "0;0;0;215;585", "0;0;0;215;0"):
+            state = hpwh.lifetime_step(state, hpwh.year_window(raw), 2026, now=0.0)
+        record = hpwh.lifetime_as_dict(state)
+        self.assertEqual(
+            record,
+            {"seed": 796.0, "total": 800.0, "reference": [0.0, 0.0, 0.0, 215.0, 585.0],
+             "year": 2026, "holding": True, "refused": [0.0, 0.0, 0.0, 215.0, 0.0],
+             "refusals": 1},
+        )
+        json.dumps(record)
+        self.assertEqual(hpwh.lifetime_from_dict(record), state)
+
+    def test_a_damaged_record_starts_over(self) -> None:
+        good = {"seed": 796.0, "total": 800.0, "reference": [0, 0, 0, 215, 585], "year": 2026}
+        self.assertEqual(hpwh.lifetime_from_dict(good).total, 800.0)
+        for bad in (
+            None, [], {}, {**good, "total": -1}, {**good, "total": "800"},
+            {**good, "total": True}, {**good, "total": float("nan")},
+            {**good, "seed": None}, {**good, "reference": "0;0;0;215;585"},
+            {**good, "reference": [0, 0, 0, 585]}, {**good, "reference": [0, 0, 0, -1, 5]},
+        ):
+            self.assertEqual(hpwh.lifetime_from_dict(bad), hpwh.Lifetime(), bad)
+        # Five zeros are a reference `year_windows` may have accepted: kept.
+        zeros = hpwh.lifetime_from_dict({**good, "seed": 0, "total": 3, "reference": [0] * 5})
+        self.assertEqual((zeros.total, zeros.ref.window), (3.0, (0.0,) * 5))
+        # The optional fields fall back one by one.
+        fallback = hpwh.lifetime_from_dict(
+            {**good, "year": "2026", "holding": "yes", "refused": [1], "refusals": -2}
+        )
+        self.assertEqual(
+            (fallback.ref.year, fallback.holding, fallback.refused, fallback.refusals),
+            (None, False, None, 0),
+        )
+
+    def test_the_tables(self) -> None:
+        self.assertEqual(hpwh.HPWH_ENERGY_COUNTERS, ENERGY_KEYS)
+        self.assertEqual(hpwh.HPWH_ENERGY_ATTRS, (CP, EC, HEAT, "date"))
 
 
 if __name__ == "__main__":

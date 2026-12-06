@@ -418,6 +418,10 @@ class BufferWriteTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({"washer-1": {"spinSpeed": "800"}}, coordinator.pending_options)
         self.assertEqual(0, start.send_calls)
         self.assertEqual("800", entity.current_option)
+        # Stamped, so a start followed meanwhile does not drop it (PR #127 review, S9).
+        self.assertIn(
+            "pending_options", getattr(coordinator, "addhon_pending_choice_at")["washer-1"]
+        )
 
     async def test_number_buffers_and_rejects_off_grid(self) -> None:
         from homeassistant.exceptions import HomeAssistantError
@@ -671,8 +675,107 @@ class _WireAppliance:
         self.commands: dict = {}
         self.info: dict = {}
 
-    def sync_command_to_params(self, name: str) -> None:
+    def sync_payload_to_params(self, params) -> None:
         pass
+
+
+class _KwargsCommand(RecordingCommand):
+    """A command that also records what the Start hands to `send`."""
+
+    async def send(self, **kwargs) -> None:
+        self.send_calls += 1
+        self.kwargs = kwargs
+
+
+class StartChosenOptionsTest(unittest.IsolatedAsyncioTestCase):
+    """Issue #142: the Start tells the engine which options the user set, when it matters."""
+
+    async def _press(self, options: dict) -> dict:
+        from custom_components.addhon.button import HonProgramCommandButton
+
+        command = _KwargsCommand(
+            {"dryLevel": Param("4"), "dryTime": Param("4"), "spinSpeed": Param("0")}
+        )
+        appliance = types.SimpleNamespace(commands={"startProgram": command})
+        coordinator = FakeCoordinator(
+            {"td-1": {"type": "TD", "name": "D", "appliance": appliance,
+                      "attributes": {}, "settings": {}}}
+        )
+        coordinator.pending_options = {"td-1": dict(options)}
+        button = HonProgramCommandButton(
+            coordinator, "td-1", FakeClient(),
+            command_name="startProgram", unique_suffix="start_program",
+            translation_key="start_program", icon="mdi:play-circle",
+        )
+        button.hass = FakeHass()
+        await button.async_press()
+        self.assertEqual(1, command.send_calls)
+        return command.kwargs
+
+    async def test_a_buffered_drying_time_names_the_chosen_options(self) -> None:
+        kwargs = await self._press({"dryLevel": "4", "dryTime": "0"})
+        self.assertEqual(frozenset({"dryLevel", "dryTime"}), kwargs["chosen_options"])
+
+    async def test_other_options_send_as_before(self) -> None:
+        kwargs = await self._press({"dryLevel": "2"})
+        self.assertNotIn("chosen_options", kwargs)
+
+
+class StartLoweredMinimumTest(unittest.IsolatedAsyncioTestCase):
+    """Issue #142: a "0" drying value goes below its range for the send alone.
+
+    `apply_pending_options` lowers the range's minimum so the "0" passes the setter; the
+    Start gives the minimum back once the send is over, whatever its outcome, and keeps
+    the "0" on success (the category holds what was started). Left at 0, the time select
+    would enumerate 30/45/59 min the programme does not offer, and the next apply of one
+    of them would fail against the schema's range.
+    """
+
+    @staticmethod
+    def _dry_time():
+        from custom_components.addhon.client.engine.parameter.range import HonParameterRange
+
+        return HonParameterRange("dryTime", {
+            "typology": "range", "minimumValue": "4", "maximumValue": "12",
+            "incrementValue": "1", "defaultValue": "4",
+        }, "parameters")
+
+    async def _press(self, command, options: dict) -> None:
+        from custom_components.addhon.button import HonProgramCommandButton
+
+        appliance = types.SimpleNamespace(commands={"startProgram": command})
+        coordinator = FakeCoordinator(
+            {"td-1": {"type": "TD", "name": "D", "appliance": appliance,
+                      "attributes": {}, "settings": {}}}
+        )
+        coordinator.pending_options = {"td-1": dict(options)}
+        button = HonProgramCommandButton(
+            coordinator, "td-1", FakeClient(),
+            command_name="startProgram", unique_suffix="start_program",
+            translation_key="start_program", icon="mdi:play-circle",
+        )
+        button.hass = FakeHass()
+        await button.async_press()
+
+    async def test_a_sent_zero_gives_the_minimum_back_and_stays(self) -> None:
+        command = _KwargsCommand({"dryLevel": Param("4"), "dryTime": self._dry_time()})
+        await self._press(command, {"dryLevel": "4", "dryTime": "0"})
+        self.assertEqual(1, command.send_calls)
+        self.assertEqual(4.0, command.parameters["dryTime"].min)
+        self.assertEqual(0, command.parameters["dryTime"].value)
+
+    async def test_a_refused_zero_is_rolled_back_with_its_minimum(self) -> None:
+        from homeassistant.exceptions import HomeAssistantError
+
+        class FailingCommand(_KwargsCommand):
+            async def send(self, **kwargs) -> None:
+                raise RuntimeError("cloud rejected")
+
+        command = FailingCommand({"dryLevel": Param("4"), "dryTime": self._dry_time()})
+        with self.assertRaises(HomeAssistantError):
+            await self._press(command, {"dryLevel": "4", "dryTime": "0"})
+        self.assertEqual(4.0, command.parameters["dryTime"].min)
+        self.assertEqual(4.0, command.parameters["dryTime"].value)
 
 
 def _real_categories(api):
@@ -783,6 +886,59 @@ class RebuildAtStartTest(unittest.IsolatedAsyncioTestCase):
             await self._button(appliance, appliance.api, "delicate").async_press()
         self.assertEqual(before, categories["delicate"].parameter_groups["parameters"])
 
+    async def test_a_refused_send_keeps_a_start_followed_meanwhile(self) -> None:
+        # PR #127 review (S5): a poll follows a start made elsewhere while our own send
+        # is awaited, then the send fails. The rollback must not put back the programme
+        # the recovery replaced, nor the values the recovery wrote.
+        from homeassistant.exceptions import HomeAssistantError
+
+        appliance = None
+        categories: dict = {}
+
+        class _RecoveringApi(_WireApi):
+            async def send_command(self, *args, **kwargs) -> bool:
+                cotton = categories["cotton"]
+                cotton.parameters["spinSpeed"].value = "0"
+                appliance.commands["startProgram"] = cotton
+                appliance.followed_starts += 1
+                raise RuntimeError("cloud refused")
+
+        api = _RecoveringApi()
+        appliance, built = _real_categories(api)
+        categories.update(built)
+        appliance.followed_starts = 0
+        appliance.commands["startProgram"] = categories["delicate"]
+        with self.assertRaises(HomeAssistantError):
+            await self._button(appliance, api, "delicate", {"spinSpeed": "1400"}).async_press()
+        self.assertIs(categories["cotton"], appliance.commands["startProgram"])
+        self.assertEqual("0", str(categories["cotton"].parameters["spinSpeed"].value))
+        # What our own send touched and no recovery replaced is still rolled back.
+        self.assertEqual("400", str(categories["delicate"].parameters["spinSpeed"].value))
+
+    async def test_a_refused_send_keeps_a_recovery_of_the_same_programme(self) -> None:
+        # The recovery may pick the very category our send was using: the pointer does
+        # not move, but the values are the recovery's and stay.
+        from homeassistant.exceptions import HomeAssistantError
+
+        appliance = None
+        categories: dict = {}
+
+        class _RecoveringApi(_WireApi):
+            async def send_command(self, *args, **kwargs) -> bool:
+                categories["delicate"].parameters["temp"].value = "20"
+                appliance.followed_starts += 1
+                raise RuntimeError("cloud refused")
+
+        api = _RecoveringApi()
+        appliance, built = _real_categories(api)
+        categories.update(built)
+        appliance.followed_starts = 0
+        appliance.commands["startProgram"] = categories["delicate"]
+        with self.assertRaises(HomeAssistantError):
+            await self._button(appliance, api, "delicate", {"spinSpeed": "1400"}).async_press()
+        self.assertIs(categories["delicate"], appliance.commands["startProgram"])
+        self.assertEqual("20", str(categories["delicate"].parameters["temp"].value))
+
     async def test_a_command_without_categories_is_not_rebuilt(self) -> None:
         # `HonCommand.categories` answers `{"_": self}` for a category-less command, and a
         # program code is never "_": the selected code must be reachable as a category or
@@ -816,13 +972,15 @@ class StartProgramLabelTest(unittest.IsolatedAsyncioTestCase):
 
     _button = RebuildAtStartTest._button
 
-    def _washer(self, labels=None):
+    def _washer(self, labels=None, appliance_type="WM"):
         from custom_components.addhon.program_labels import COORDINATOR_ATTR, ProgramLabels
 
         api = _LabelApi()
         appliance, categories = _real_categories(api)
-        appliance.appliance_type = "WM"
+        appliance.appliance_type = appliance_type
         button = self._button(appliance, api, "cotton")
+        # The Start button reads the type off the coordinator entry, not the appliance.
+        button._appliance_data["type"] = appliance_type
         if labels is not None:
             setattr(button.coordinator, COORDINATOR_ATTR, ProgramLabels(labels))
         return api, appliance, categories, button
@@ -838,6 +996,11 @@ class StartProgramLabelTest(unittest.IsolatedAsyncioTestCase):
                 api, _, _, button = self._washer(labels)
                 await button.async_press()
                 self.assertEqual("PROGRAMS.WM.COTTON", api.bodies[0]["prStr"])
+
+    async def test_a_dryer_start_carries_its_label_too(self) -> None:
+        api, _, _, button = self._washer({"TD": {"COTTON": "Cotone"}}, "TD")
+        await button.async_press()
+        self.assertEqual("Cotone", api.bodies[0]["prStr"])
 
     async def test_a_favourite_keeps_its_own_name(self) -> None:
         api, _, categories, button = self._washer({"WM_WD": {"COTTON": "Cotone"}})
@@ -2120,6 +2283,36 @@ class ExclusiveOptionsTest(unittest.IsolatedAsyncioTestCase):
         await self._switch(coordinator, "intensiveMode", "intensive_mode").async_turn_on()
         self.assertEqual({"washer-1": {"intensiveMode": "1"}}, coordinator.pending_options)
 
+    def _dryer(self, anticrease="1", best_ironing="0"):
+        # Issue #142: the HLE H9A3TE-80/N, both options 0/1 ranges.
+        return self._coordinator(fast="0", extra={
+            "anticrease": RangeParam(0, 1, 1, value=anticrease),
+            "bestIroning": RangeParam(0, 1, 1, value=best_ironing),
+        })
+
+    async def test_best_ironing_on_buffers_anti_crease_off(self) -> None:
+        # `checkAndApplyBestIroningRules`, apk2 decomp.txt:2638397.
+        coordinator = self._dryer(anticrease="1")
+        await self._switch(coordinator, "bestIroning", "best_ironing").async_turn_on()
+        self.assertEqual(
+            {"washer-1": {"bestIroning": "1", "anticrease": "0"}}, coordinator.pending_options
+        )
+
+    async def test_anti_crease_on_buffers_best_ironing_off(self) -> None:
+        # `checkAndApplyAnticreaseRules`, apk2 decomp.txt:2638510.
+        coordinator = self._dryer(anticrease="0", best_ironing="1")
+        await self._switch(coordinator, "anticrease", "anticrease").async_turn_on()
+        self.assertEqual(
+            {"washer-1": {"anticrease": "1", "bestIroning": "0"}}, coordinator.pending_options
+        )
+
+    async def test_anti_crease_on_a_washer_without_best_ironing_clears_nothing(self) -> None:
+        coordinator = self._coordinator(
+            fast="0", extra={"anticrease": RangeParam(0, 1, 1, value="0")}
+        )
+        await self._switch(coordinator, "anticrease", "anticrease").async_turn_on()
+        self.assertEqual({"washer-1": {"anticrease": "1"}}, coordinator.pending_options)
+
 
 class KeepFreshHiddenAtStartTest(unittest.TestCase):
     """Issue #112: where the app hides Keep Fresh, a Start sends the programme's value."""
@@ -2167,6 +2360,121 @@ class KeepFreshHiddenAtStartTest(unittest.TestCase):
             platform="CHG",
         )
         self.assertIn("permanentPressStatus", options)
+
+
+
+class ForgetChoicesAfterAFollowedStartTest(unittest.TestCase):
+    """Issue #112, decision D2 of 2026-10-06: a start made elsewhere drops the
+    programme and options chosen in Home Assistant and not started, as a reload does.
+    """
+
+    @staticmethod
+    def _poll(coordinator, followed):
+        from custom_components.addhon.program_options import (
+            forget_choices_after_followed_starts,
+        )
+
+        data = {
+            key: {"appliance": types.SimpleNamespace(followed_starts=count)}
+            for key, count in followed.items()
+        }
+        forget_choices_after_followed_starts(coordinator, data)
+
+    @staticmethod
+    def _coordinator():
+        from custom_components.addhon.const import (
+            PROGRAM_PENDING_OPTIONS,
+            PROGRAM_PENDING_STORE,
+        )
+
+        coordinator = types.SimpleNamespace()
+        setattr(coordinator, PROGRAM_PENDING_STORE, {"wm": "iot_wash_dark", "dw": "eco"})
+        setattr(coordinator, PROGRAM_PENDING_OPTIONS, {"wm": {"temp": "60"}, "dw": {"x": "1"}})
+        return coordinator, PROGRAM_PENDING_STORE, PROGRAM_PENDING_OPTIONS
+
+    def test_the_choices_of_the_appliance_that_followed_a_start_are_dropped(self) -> None:
+        coordinator, programs, options = self._coordinator()
+        self._poll(coordinator, {"wm": 0, "dw": 0})
+        self._poll(coordinator, {"wm": 1, "dw": 0})
+        self.assertEqual({"dw": "eco"}, getattr(coordinator, programs))
+        self.assertEqual({"dw": {"x": "1"}}, getattr(coordinator, options))
+
+    def test_the_first_poll_only_takes_note(self) -> None:
+        # The count after setup describes the setup itself, not a start to follow.
+        coordinator, programs, options = self._coordinator()
+        self._poll(coordinator, {"wm": 3, "dw": 0})
+        self.assertEqual({"wm": "iot_wash_dark", "dw": "eco"}, getattr(coordinator, programs))
+        self.assertEqual(2, len(getattr(coordinator, options)))
+
+    def test_a_steady_count_keeps_the_choices(self) -> None:
+        coordinator, programs, _ = self._coordinator()
+        self._poll(coordinator, {"wm": 1, "dw": 0})
+        self._poll(coordinator, {"wm": 1, "dw": 0})
+        self.assertEqual({"wm": "iot_wash_dark", "dw": "eco"}, getattr(coordinator, programs))
+
+    def test_an_appliance_without_the_count_is_left_alone(self) -> None:
+        from custom_components.addhon.program_options import (
+            forget_choices_after_followed_starts,
+        )
+
+        coordinator, programs, _ = self._coordinator()
+        forget_choices_after_followed_starts(coordinator, {"wm": {"appliance": object()}})
+        forget_choices_after_followed_starts(coordinator, {"wm": {}, "dw": None})
+        self.assertEqual({"wm": "iot_wash_dark", "dw": "eco"}, getattr(coordinator, programs))
+
+    def test_a_choice_made_while_the_poll_ran_is_kept(self) -> None:
+        # PR #127 review (S9): a choice made after the poll that saw the followed
+        # start began is newer than that start, and is the user's next one.
+        from custom_components.addhon.program_options import (
+            forget_choices_after_followed_starts,
+            mark_pending_choice,
+        )
+
+        coordinator, programs, options = self._coordinator()
+        self._poll(coordinator, {"wm": 0, "dw": 0})
+        mark_pending_choice(coordinator, "wm", programs, at=105.0)
+        mark_pending_choice(coordinator, "wm", options, at=106.0)
+        data = {"wm": {"appliance": types.SimpleNamespace(followed_starts=1)}}
+        forget_choices_after_followed_starts(coordinator, data, poll_started=100.0)
+        self.assertEqual("iot_wash_dark", getattr(coordinator, programs)["wm"])
+        self.assertEqual({"temp": "60"}, getattr(coordinator, options)["wm"])
+
+    def test_a_choice_made_before_the_poll_is_dropped(self) -> None:
+        from custom_components.addhon.program_options import (
+            forget_choices_after_followed_starts,
+            mark_pending_choice,
+        )
+
+        coordinator, programs, options = self._coordinator()
+        self._poll(coordinator, {"wm": 0, "dw": 0})
+        mark_pending_choice(coordinator, "wm", programs, at=95.0)
+        mark_pending_choice(coordinator, "wm", options, at=96.0)
+        data = {"wm": {"appliance": types.SimpleNamespace(followed_starts=1)}}
+        forget_choices_after_followed_starts(coordinator, data, poll_started=100.0)
+        self.assertNotIn("wm", getattr(coordinator, programs))
+        self.assertNotIn("wm", getattr(coordinator, options))
+
+    def test_each_store_keeps_its_own_instant(self) -> None:
+        # PR #127 review: one stamp per appliance let an option chosen after the poll
+        # began keep a programme chosen before it.
+        from custom_components.addhon.program_options import (
+            forget_choices_after_followed_starts,
+            mark_pending_choice,
+        )
+
+        coordinator, programs, options = self._coordinator()
+        self._poll(coordinator, {"wm": 0, "dw": 0})
+        mark_pending_choice(coordinator, "wm", programs, at=95.0)
+        mark_pending_choice(coordinator, "wm", options, at=105.0)
+        data = {"wm": {"appliance": types.SimpleNamespace(followed_starts=1)}}
+        forget_choices_after_followed_starts(coordinator, data, poll_started=100.0)
+        self.assertNotIn("wm", getattr(coordinator, programs))
+        self.assertEqual({"temp": "60"}, getattr(coordinator, options)["wm"])
+
+    def test_a_coordinator_with_no_choices_yet_is_fine(self) -> None:
+        coordinator = types.SimpleNamespace()
+        self._poll(coordinator, {"wm": 0})
+        self._poll(coordinator, {"wm": 1})
 
 
 if __name__ == "__main__":

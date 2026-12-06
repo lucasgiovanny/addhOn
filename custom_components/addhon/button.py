@@ -14,6 +14,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .base_entity import HonAccountEntity, HonBaseEntity
+from .command_dispatch import async_dispatch_patch
 from .const import (
     APPLIANCE_DW,
     APPLIANCE_FR,
@@ -21,10 +22,12 @@ from .const import (
     APPLIANCE_HW,
     APPLIANCE_PROGRAM_GROUP,
     APPLIANCE_REF,
+    APPLIANCE_TD,
     APPLIANCE_WD,
     APPLIANCE_WH,
     APPLIANCE_WM,
     CONF_ENABLE_DEBUG,
+    CONF_ENABLE_EXPERIMENTAL,
     CONF_ENABLE_MQTT_DEBUG,
     DOMAIN,
     PROGRAM_PARAM_NAMES,
@@ -34,6 +37,15 @@ from .const import (
 from .date import VAC_END_PARAM, VAC_START_PARAM, VAC_UNSET_DATE
 from .debug_utils import command_names, param_snapshot, redact_id, redact_store
 from .hon_commands import async_send_command, find_settings_param, with_operation
+from .hpwh import (
+    HPWH_SCHEDULE_LOCK_STORE,
+    HPWH_VACATION_KEYS,
+    raise_refusal,
+    schedule_lock,
+    schedule_writes_supported,
+    vacation_block,
+    vacation_clear_patch,
+)
 from .logging_utils import reset_integration_log_level, silence_mqtt_noise
 from .param_rollback import restore_params, snapshot_params
 from .program_labels import for_coordinator
@@ -45,6 +57,7 @@ from .program_options import (
     is_half_load_with_diverter,
 )
 from .ref_programs import download_codes
+from .remote_control import raise_if_start_blocked, start_blocked
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -61,6 +74,10 @@ async def async_setup_entry(
     entry_data = hass.data[DOMAIN][entry.entry_id]
     coordinator = entry_data["coordinator"]
     client = entry_data["client"]
+    # Guarded like the switch platform: only the heat-pump vacation button reads it.
+    experimental = bool(
+        (getattr(entry, "options", None) or {}).get(CONF_ENABLE_EXPERIMENTAL, False)
+    )
     entities = []
     for appliance_id, data in coordinator.data.items():
         app_type = data.get("type")
@@ -107,6 +124,16 @@ async def async_setup_entry(
                     "repository names (ref_programs.REF_DOWNLOAD_PRESETS)",
                     data.get("name"),
                     redact_id(appliance_id),
+                )
+            continue
+        if app_type == APPLIANCE_HW:
+            # The heat-pump water heater's vacation clear (block 5): experimental, and
+            # only where its write is rebuilt (plain m7/m8, the three keys declared).
+            if experimental and schedule_writes_supported(
+                data.get("appliance"), HPWH_VACATION_KEYS
+            ):
+                entities.append(
+                    HonHeatPumpVacationClearButton(coordinator, appliance_id, client)
                 )
             continue
         if app_type not in APPLIANCE_PROGRAM_GROUP:
@@ -267,6 +294,18 @@ class HonProgramCommandButton(HonBaseEntity, ButtonEntity):
                 translation_domain=DOMAIN,
                 translation_key="appliance_or_client_unavailable",
             )
+        # Remote control switched off on the panel ("0"): the app disables its start
+        # button, so the start is refused before anything is touched or sent. Stop is
+        # never gated.
+        if self._command_name == "startProgram":
+            start_type = self._appliance_data.get("type")
+            if start_blocked(start_type, self._get_attr):
+                _LOGGER.debug(
+                    "Button debug: start refused, remote control off id=%s type=%s",
+                    redact_id(self._appliance_id),
+                    start_type,
+                )
+                raise_if_start_blocked(start_type, self._get_attr)
 
         # Start: we apply the program chosen from the select (if present).
         # We read it here on the HA event loop and pass it into _inner.
@@ -300,9 +339,14 @@ class HonProgramCommandButton(HonBaseEntity, ButtonEntity):
             self._command_name == "startProgram"
             and appliance_type in (APPLIANCE_WM, APPLIANCE_WD)
         )
-        # Issue #112: a washer start names its programme (`prStr`) in the user's
-        # language. The catalog is immutable, so reading it from `_inner` is safe.
-        program_labels = for_coordinator(self.coordinator) if washer_start else None
+        # Issue #112/#133: a washer, washer-dryer or dryer start names its programme
+        # (`prStr`) in the user's language. The catalog is immutable, so reading it
+        # from `_inner` is safe.
+        labelled_start = (
+            self._command_name == "startProgram"
+            and appliance_type in (APPLIANCE_WM, APPLIANCE_WD, APPLIANCE_TD)
+        )
+        program_labels = for_coordinator(self.coordinator) if labelled_start else None
         _LOGGER.debug(
             "Button debug: press '%s' id=%s pending_program=%s options=%s store=%s commands=%s",
             self._command_name,
@@ -337,6 +381,9 @@ class HonProgramCommandButton(HonBaseEntity, ButtonEntity):
                     rollback["name"] = self._command_name
                     rollback["original_command"] = command
                     rollback["snapshots"] = [(params, snapshot_params(params))]
+                    # A start made elsewhere may be followed while the send is awaited
+                    # (issue #112); its count tells the rollback (PR #127 review, S5).
+                    rollback["followed_starts"] = getattr(appliance, "followed_starts", None)
                     if _LOGGER.isEnabledFor(logging.DEBUG):
                         _LOGGER.debug(
                             "Button debug: before command '%s' params=%s",
@@ -435,8 +482,11 @@ class HonProgramCommandButton(HonBaseEntity, ButtonEntity):
                         if washer_start
                         else pending_options
                     )
+                    applied: list[str] = []
+                    # The range minimums a "0" drying value lowered, given back below.
+                    lowered: dict[str, float] = {}
                     if options:
-                        applied = apply_pending_options(params, options)
+                        applied = apply_pending_options(params, options, lowered)
                         _LOGGER.debug(
                             "Button debug: applied %d/%d program options %s",
                             len(applied),
@@ -479,7 +529,17 @@ class HonProgramCommandButton(HonBaseEntity, ButtonEntity):
                         label = program_labels.label(appliance_type, slug)
                         if label:
                             send_kwargs["program_label"] = label
+                    # Issue #142: a drying time the user put to "0" in Home Assistant is a
+                    # choice the engine keeps. Passed only then, like the label above.
+                    if "dryTime" in applied:
+                        send_kwargs["chosen_options"] = frozenset(applied)
                     await command.send(**send_kwargs)
+                    # Sent: the "0" stays in the category (what was started), the range
+                    # gets its minimum back -- the drying-time select enumerates from it,
+                    # and a later apply validates against it. Written directly, not
+                    # through the value setter, which would refuse the "0" now in there.
+                    for name, minimum in lowered.items():
+                        params[name].min = minimum
                     rollback.clear()  # sent: nothing to roll back
                     _LOGGER.debug("Button debug: command '%s' send completed", self._command_name)
 
@@ -523,9 +583,25 @@ class HonProgramCommandButton(HonBaseEntity, ButtonEntity):
                 cmds = rollback.get("commands")
                 name = rollback.get("name")
                 original = rollback.get("original_command")
-                if isinstance(cmds, dict) and original is not None and cmds.get(name) is not original:
+                current = cmds.get(name) if isinstance(cmds, dict) else None
+                # A start followed while the send was awaited supersedes it: the
+                # programme it points at and the values it wrote stay, and only what
+                # our send alone touched goes back (PR #127 review, S5).
+                followed_before = rollback.get("followed_starts")
+                recovered = isinstance(followed_before, int) and (
+                    getattr(appliance, "followed_starts", followed_before) != followed_before
+                )
+                if (
+                    not recovered
+                    and isinstance(cmds, dict)
+                    and original is not None
+                    and current is not original
+                ):
                     cmds[name] = original
+                kept = getattr(current, "parameters", None) if recovered else None
                 for ps, snap in reversed(rollback.get("snapshots", [])):
+                    if kept is not None and ps is kept:
+                        continue
                     restore_params(ps, snap)
             _LOGGER.error(
                 "Button %s: command error: %s",
@@ -621,6 +697,32 @@ class HonRefPresetButton(HonBaseEntity, ButtonEntity):
         # is not cosmetic: `number.target_temp_zone1` and its siblings show the new
         # values on the next poll. The preset's own identity is not recoverable and
         # nothing here pretends otherwise.
+        await self._async_request_command_refresh()
+
+
+class HonHeatPumpVacationClearButton(HonBaseEntity, ButtonEntity):
+    """End the heat-pump water heater's vacation, as the app's switch does.
+
+    Both dates at the app's `turnOffDate` '2000-01-01' with `grSetVacDate`
+    (apk2 decomp.txt:2334636-2334637, 4490243-4490251). A button, not a switch:
+    "on" would need two dates nobody chose.
+    """
+
+    _attr_translation_key = "vacation_clear"
+    _attr_icon = "mdi:calendar-remove"
+
+    def __init__(self, coordinator, appliance_id: str, client=None) -> None:
+        super().__init__(coordinator, appliance_id, client)
+        self._attr_unique_id = f"{appliance_id}_vacation_clear"
+
+    async def async_press(self) -> None:
+        async with schedule_lock(
+            self._coordinator_store(HPWH_SCHEDULE_LOCK_STORE), self._appliance_id
+        ):
+            raise_refusal(vacation_block(self._get_attr))
+            await async_dispatch_patch(
+                self.hass, self._hon_client, self._appliance, vacation_clear_patch()
+            )
         await self._async_request_command_refresh()
 
 

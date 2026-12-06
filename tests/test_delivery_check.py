@@ -249,6 +249,133 @@ def test_only_the_keys_that_change_are_compared(caplog) -> None:
     assert "boostStatus" not in warnings[0]
 
 
+@pytest.mark.parametrize(
+    ("key", "sent", "published"),
+    [
+        # The app writes the sterilization hour unpadded (apk2 decomp.txt:4592323-
+        # 4592332); #115 publishes "15:00".
+        ("sterilizationTime", "15:0", "15:00"),
+        ("sterilizationTime", "3:30", "03:30"),
+        # It writes the eco day mask in lower case (4505245); #113 and #115 publish "7F".
+        ("opp1EcoDays", "1f", "1F"),
+    ],
+)
+def test_the_appliances_own_spelling_is_the_value_sent(caplog, key, sent, published) -> None:
+    appliance = _Appliance(**{key: "0:0" if key == "sterilizationTime" else "7F"})
+    _arm(appliance, {key: sent})
+    appliance.cloud_read("2026-10-01T10:17:48.4Z", "2026-10-01T10:17:49.1Z",
+                         **{key: published})
+
+    diagnostics.observe_shadow_read(appliance, timestamp=_SENT_AT + 47)
+
+    assert _warnings(caplog) == []
+
+
+@pytest.mark.parametrize(
+    ("sent", "published"),
+    [
+        # phroc's HP150M8-9, beta11: the firmware keeps the setpoint in whole °F, so
+        # 63 comes back as 145 °F = 62.8 and 59 as 138 °F = 58.9, also when set from
+        # the app (apk2/analysis/issue115-hw/7-prova-beta11-2026-10-07.md).
+        ("63", "62.8"),
+        ("59", "58.9"),
+        # 61 is 141.8 °F: 60.6 if the firmware truncates rather than rounds.
+        ("61", "60.6"),
+        ("65", "65.0"),
+    ],
+)
+def test_a_setpoint_back_in_whole_fahrenheit_is_the_value_sent(
+    caplog, sent, published
+) -> None:
+    appliance = _Appliance(tempSel="65" if sent != "65" else "60")
+    _arm(appliance, {"tempSel": sent})
+    appliance.cloud_read("2026-10-07T17:27:07.0Z", "2026-10-07T17:27:07.9Z",
+                         tempSel=published)
+
+    diagnostics.observe_shadow_read(appliance, timestamp=_SENT_AT + 63)
+
+    assert _warnings(caplog) == []
+
+
+def test_only_the_water_heater_reads_its_setpoint_to_the_degree(caplog) -> None:
+    # PR #127 review: the whole-°F firmware is the water heater's; any other type
+    # that ever arms the check keeps comparing its setpoint exactly.
+    appliance = _Appliance("AC", tempSel="25")
+    _arm(appliance, {"tempSel": "23"})
+    appliance.cloud_read("2026-10-07T17:27:07.0Z", "2026-10-07T17:27:07.9Z",
+                         tempSel="22.8")
+
+    diagnostics.observe_shadow_read(appliance, timestamp=_SENT_AT + 63)
+
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    assert "tempSel is 22.8, 23 was sent" in warnings[0]
+
+
+def test_a_setpoint_already_on_that_degree_arms_nothing(caplog) -> None:
+    # Home Assistant shows 62.8 as 63 (`water_heater.target_temperature`).
+    appliance = _Appliance(tempSel="62.8")
+    _arm(appliance, {"tempSel": "63"})
+    appliance.cloud_read("2026-10-07T17:27:07.0Z", "2026-10-07T17:27:07.0Z",
+                         tempSel="65")
+
+    diagnostics.observe_shadow_read(appliance, timestamp=_SENT_AT + 63)
+
+    assert _warnings(caplog) == []
+
+
+def test_a_spelling_already_there_arms_nothing(caplog) -> None:
+    appliance = _Appliance(sterilizationTime="15:00", opp1EcoDays="1F")
+    _arm(appliance, {"sterilizationTime": "15:0", "opp1EcoDays": "1f"})
+    appliance.cloud_read("2026-10-01T10:07:58.9Z", "2026-10-01T10:07:59.0Z",
+                         sterilizationTime="3:00", opp1EcoDays="7F")
+
+    diagnostics.observe_shadow_read(appliance, timestamp=_SENT_AT + 47)
+
+    assert _warnings(caplog) == []
+
+
+def test_an_mqtt_push_in_the_appliances_spelling_closes_the_check(caplog) -> None:
+    appliance = _Appliance(sterilizationTime="0:0")
+    _arm(appliance, {"sterilizationTime": "15:0"})
+
+    diagnostics.observe_mqtt_update(appliance, {"sterilizationTime": "15:00"},
+                                    timestamp=_SENT_AT + 2)
+    appliance.cloud_read("2026-10-01T10:18:01.3Z", "2026-10-01T10:18:01.3Z",
+                         sterilizationTime="4:00")
+    diagnostics.observe_shadow_read(appliance, timestamp=_SENT_AT + 47)
+
+    assert _warnings(caplog) == []
+
+
+@pytest.mark.parametrize(
+    ("key", "sent", "published"),
+    [
+        ("sterilizationTime", "15:0", "15:30"),
+        ("sterilizationTime", "15:0", "5:00"),
+        ("opp1EcoDays", "1f", "7F"),
+        # Only a clock and a hex mask are respelled: other text stays exact.
+        ("operationName", "grSetEcoTime", "GRSETECOTIME"),
+        # A setpoint is read to the whole degree, and no further.
+        ("tempSel", "63", "62.4"),
+        ("tempSel", "63", "63.5"),
+        # Only the setpoint: any other number stays exact.
+        ("otherTemp", "63", "62.8"),
+    ],
+)
+def test_another_value_still_warns(caplog, key, sent, published) -> None:
+    appliance = _Appliance(**{key: "x"})
+    _arm(appliance, {key: sent})
+    appliance.cloud_read("2026-10-01T10:18:51.0Z", "2026-10-01T10:18:52.0Z",
+                         **{key: published})
+
+    diagnostics.observe_shadow_read(appliance, timestamp=_SENT_AT + 47)
+
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    assert f"{key} is {published}, {sent} was sent" in warnings[0]
+
+
 def test_a_newer_send_replaces_the_check(caplog) -> None:
     """The slot only ever shows the latest command: an older check is dropped."""
     appliance = _Appliance(tempSel="65")

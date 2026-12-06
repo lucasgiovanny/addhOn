@@ -909,7 +909,35 @@ class DiagnosticsRedactionTest(unittest.TestCase):
         "transactionid", "transaction_id", "mobileid", "mobile_id",
         # The table keys of the `/history` rows printed by `command_history` (#112).
         "pk", "sk", "sk_secondary",
+        # The hOn account that started the cycle, in `attributes.activity` (#112).
+        "principaluserid",
+        # The second account the same activity names (#131).
+        "secondaryuserid",
     )
+
+    def test_the_second_account_of_a_cycle_is_masked_in_the_activity(self):
+        # infy1995's dump (#131): next to principalUserId the activity names a
+        # second account in `secondaryUserId`.
+        activity = {
+            "category": "CYCLE",
+            "attributes": {"secondaryUserId": "second-account-id", "prCode": "116"},
+        }
+        printed = diagnostics._redact({"attributes": {"activity": activity}})
+        attributes = printed["attributes"]["activity"]["attributes"]
+        self.assertEqual("***", attributes["secondaryUserId"])
+        self.assertEqual("116", attributes["prCode"])
+
+    def test_the_account_that_started_a_cycle_is_masked_in_the_activity(self):
+        # Lajahome's and infy1995's dumps (#112): the start from the official app
+        # names the account in `activity.attributes.principalUserId`.
+        activity = {
+            "category": "CYCLE",
+            "attributes": {"principalUserId": "001000000000000AAA", "prCode": "116"},
+        }
+        printed = diagnostics._redact({"attributes": {"activity": activity}})
+        attributes = printed["attributes"]["activity"]["attributes"]
+        self.assertEqual("***", attributes["principalUserId"])
+        self.assertEqual("116", attributes["prCode"])
 
     def test_credential_key_names_are_redacted_anywhere_they_appear(self):
         """The entry envelope redacts with explicit literals, so the CREDENTIAL half
@@ -1097,6 +1125,95 @@ class EntryOptionsWhitelistGuardTest(unittest.TestCase):
         )
 
 
+class CommandHistoryRefreshTest(unittest.TestCase):
+    """The dump asks the client to read `/history` again first (issues #112, #115)."""
+
+    class _Client:
+        def __init__(self, fail=False):
+            self.calls: list = []
+            self.fail = fail
+
+        def refresh_command_history_sync(self, appliance):
+            self.calls.append(appliance)
+            if self.fail:
+                raise TimeoutError("watchdog")
+            appliance.command_history = [
+                {"command": {"commandName": "startProgram", "timestamp": "2026-10-04T07:31:55Z"}}
+            ]
+            appliance.command_history_refresh = "ok"
+
+    def _hass(self, client):
+        class _Hass(FakeHass):
+            async def async_add_executor_job(self, fn, *args):
+                return fn(*args)
+
+        hass = _Hass(_build_coordinator())
+        hass.data[DOMAIN]["e1"]["client"] = client
+        return hass
+
+    def test_a_device_dump_re_reads_the_list_of_its_appliance(self):
+        client = self._Client()
+        device = FakeDevice(identifiers={(DOMAIN, WD_ID)})
+        result = _run(
+            diagnostics.async_get_device_diagnostics(self._hass(client), FakeEntry(), device)
+        )
+        self.assertEqual(1, len(client.calls))
+        section = result["appliance"]["command_history"]
+        self.assertEqual("ok", section["refresh"])
+        self.assertEqual(
+            "2026-10-04T07:31:55Z", section["entries"][0]["command"]["timestamp"]
+        )
+
+    def test_an_entry_dump_re_reads_every_appliance_once(self):
+        client = self._Client()
+        _run(diagnostics.async_get_config_entry_diagnostics(self._hass(client), FakeEntry()))
+        self.assertEqual(2, len(client.calls))
+        self.assertEqual(2, len({id(appliance) for appliance in client.calls}))
+
+    def test_a_failing_re_read_still_yields_the_dump(self):
+        client = self._Client(fail=True)
+        device = FakeDevice(identifiers={(DOMAIN, WD_ID)})
+        result = _run(
+            diagnostics.async_get_device_diagnostics(self._hass(client), FakeEntry(), device)
+        )
+        self.assertEqual(1, len(client.calls))
+        self.assertEqual("WD", result["appliance"]["type"])
+
+
+class LaundryCentreUnitDiagnosticsTest(unittest.TestCase):
+    """A unit device of a Laundry Centre downloads the dump of its LC (#124)."""
+
+    def _hass(self):
+        coord = _build_coordinator()
+        coord.data["mac-1"] = {
+            "type": "LC", "name": "LC", "model": "CLC108GNU1",
+            "attributes": {"WMmachMode": 2}, "statistics": {},
+        }
+        coord.data["x"] = {
+            "type": "WM", "name": "Plain", "model": "HW", "attributes": {}, "statistics": {},
+        }
+        return FakeHass(coord)
+
+    def _dump(self, hass, identifier):
+        device = FakeDevice(identifiers={(DOMAIN, identifier)})
+        return _run(diagnostics.async_get_device_diagnostics(hass, FakeEntry(), device))
+
+    def test_a_unit_device_returns_the_dump_of_its_lc(self):
+        hass = self._hass()
+        parent = self._dump(hass, "mac-1")
+        for unit in ("mac-1_WM", "mac-1_TD"):
+            with self.subTest(unit):
+                result = self._dump(hass, unit)
+                self.assertEqual(set(parent), set(result))
+                self.assertIn("appliance", result)
+                self.assertEqual("LC", result["appliance"]["type"])
+
+    def test_a_non_lc_prefix_keeps_the_empty_result(self):
+        hass = self._hass()
+        self.assertEqual(["generated_at"], list(self._dump(hass, "x_WM")))
+        self.assertEqual(["generated_at"], list(self._dump(hass, "absent_WM")))
+
+
 class DiagnosticsDeviceTest(unittest.TestCase):
     def test_device_diagnostics_returns_single_matching_appliance(self):
         coord = _build_coordinator()
@@ -1187,6 +1304,7 @@ class AccountDeviceDiagnosticsTest(unittest.TestCase):
                 "platforms",
                 "last_poll",
                 "last_fetch",
+                "unconnected_appliances",
                 "command_catalog",
                 "appliances",
             ],
@@ -2775,8 +2893,14 @@ class LastFetchDiagnosticsTest(unittest.TestCase):
         # `last_poll` must fall over this one without being told it exists.
         result = self._dump(_FetchClient({"outcome": "ok", "count": 0}))
         self.assertEqual(
-            ["last_poll", "last_fetch", "command_catalog", "appliances"],
-            list(result)[-4:],
+            [
+                "last_poll",
+                "last_fetch",
+                "unconnected_appliances",
+                "command_catalog",
+                "appliances",
+            ],
+            list(result)[-5:],
         )
         # And it did not take over the first key, which `generated_at` owns.
         self.assertEqual("generated_at", next(iter(result)))
@@ -4401,6 +4525,20 @@ class HobDerivedCoverageTest(unittest.TestCase):
         self.assertNotIn("sensor.remaining_time_zone1", sources)
 
 
+# Block 5's writes, as `hpwh.py` sends them (sterilization: always all four keys;
+# eco windows: the scheme, the day mask, the twelve windows, the operation name).
+STERILIZATION = (
+    "sterilizationStatus", "sterilizationInterval", "sterilizationTime",
+    "sterilizationTempSel",
+)
+ECO_SCHEDULE = (
+    "offPeakPeriodScheme", "opp1EcoDays",
+    *(f"opp{period}Eco{edge}Time{slot}"
+      for period in (1, 2) for slot in (1, 2, 3) for edge in ("Start", "End")),
+    "operationName",
+)
+
+
 class HeatPumpStateCoverageTest(unittest.TestCase):
     """The HW state sensor (#113) reads attributes no description table names."""
 
@@ -4437,6 +4575,133 @@ class HeatPumpStateCoverageTest(unittest.TestCase):
         self.assertEqual(sources["switch.boost_switch"]["write"], ["boostStatus"])
         for name in ("onOffStatus", "tempSel", "boostStatus", "machMode"):
             self.assertIn(name, params)
+
+
+class HeatPumpEnergySectionTest(unittest.TestCase):
+    """`energy_counters`: what each energy counter of a HW holds (#115)."""
+
+    CP, EC = "energyConsumptionYearCp", "energyConsumptionYearEc"
+    RECORD = {
+        "seed": 796.0, "total": 800.0, "reference": [0.0, 0.0, 0.0, 215.0, 585.0],
+        "year": 2026, "holding": True, "refused": [0.0, 0.0, 0.0, 215.0, 0.0],
+        "refusals": 1,
+    }
+    HELD_NOTHING = {
+        "seed": 142.0, "total": 142.0, "reference": [0.0, 0.0, 0.0, 100.0, 42.0],
+        "year": 2026, "holding": False, "refused": None, "refusals": 0,
+    }
+
+    @staticmethod
+    def _data(app_type: str = "HW") -> dict:
+        return {
+            "appliance": FakeAppliance(commands={}),
+            "type": app_type,
+            "attributes": {},
+            "statistics": {},
+        }
+
+    def _block(self, counters, app_type: str = "HW") -> dict:
+        return diagnostics._appliance_block("hw-1", self._data(app_type), energy_counters=counters)
+
+    def test_each_counter_as_it_stands_after_the_entities(self) -> None:
+        block = self._block({"total_energy": {self.CP: self.RECORD, self.EC: self.HELD_NOTHING}})
+        self.assertEqual(
+            block["energy_counters"],
+            {"total_energy": {self.CP: self.RECORD, self.EC: self.HELD_NOTHING}},
+        )
+        keys = list(block)
+        self.assertEqual(keys.index("entities") + 1, keys.index("energy_counters"))
+        json.dumps(block)
+
+    def test_empty_when_no_counter_runs(self) -> None:
+        # `{}` is the finding: no counter entity is running for this appliance.
+        self.assertEqual(self._block(None)["energy_counters"], {})
+        self.assertEqual(self._block({})["energy_counters"], {})
+
+    def test_absent_for_another_type(self) -> None:
+        block = self._block({"total_energy": {self.CP: self.RECORD}}, app_type="WM")
+        self.assertNotIn("energy_counters", block)
+
+    def test_only_known_counters_and_readable_records(self) -> None:
+        block = self._block({
+            "total_energy": {self.CP: self.RECORD, "accumulatedHeatYear": self.RECORD,
+                             self.EC: {"total": "garbage"}},
+            "heat_produced": "garbage",
+            "user@example.com": {self.CP: self.RECORD},
+        })
+        self.assertEqual(block["energy_counters"], {"total_energy": {self.CP: self.RECORD}})
+
+    def test_the_dumps_read_the_coordinator_store(self) -> None:
+        coordinator = FakeCoordinator({"hw-1": self._data()})
+        coordinator.hpwh_energy_counters = {
+            "hw-1": {"heater_energy": {self.EC: self.HELD_NOTHING}},
+            "other": {"heater_energy": {self.EC: self.RECORD}},
+        }
+        expected = {"heater_energy": {self.EC: self.HELD_NOTHING}}
+        result = _run(
+            diagnostics.async_get_config_entry_diagnostics(FakeHass(coordinator), FakeEntry())
+        )
+        self.assertEqual(result["appliances"][0]["energy_counters"], expected)
+        device = FakeDevice({(DOMAIN, "hw-1")})
+        result = _run(
+            diagnostics.async_get_device_diagnostics(FakeHass(coordinator), FakeEntry(), device)
+        )
+        self.assertEqual(result["appliance"]["energy_counters"], expected)
+
+
+class OptionSourcesSectionTest(unittest.TestCase):
+    """`option_sources`: which link of `_current_raw` gave each option's value (issue #138)."""
+
+    @staticmethod
+    def _block(sources) -> dict:
+        data = {
+            "appliance": FakeAppliance(commands={}),
+            "type": "WM",
+            "attributes": {},
+            "statistics": {},
+        }
+        return diagnostics._appliance_block("wm-1", data, option_sources=sources)
+
+    def test_printed_after_option_slots_from_the_store(self) -> None:
+        block = self._block({"stainType": "cycle", "temp": "shadow", "spinSpeed": "none"})
+        self.assertEqual(
+            {"stainType": "cycle", "temp": "shadow", "spinSpeed": "none"},
+            block["option_sources"],
+        )
+        keys = list(block)
+        self.assertEqual("coverage", keys[keys.index("option_sources") + 1])
+        if "option_slots" in keys:
+            self.assertEqual(keys.index("option_slots") + 1, keys.index("option_sources"))
+        json.dumps(block)
+
+    def test_a_source_outside_the_closed_vocabulary_is_dropped(self) -> None:
+        block = self._block({
+            "temp": "shadow", "spinSpeed": "somewhere", "stainType": 3, "prCode": None,
+        })
+        self.assertEqual({"temp": "shadow"}, block["option_sources"])
+
+    def test_absent_when_the_store_has_nothing(self) -> None:
+        for store in (None, {}, "garbage", {"temp": "somewhere"}):
+            with self.subTest(store=store):
+                self.assertNotIn("option_sources", self._block(store))
+
+    def test_the_dumps_read_the_coordinator_store(self) -> None:
+        coordinator = FakeCoordinator({"hw-1": {
+            "appliance": FakeAppliance(commands={}), "type": "WM",
+            "attributes": {}, "statistics": {},
+        }})
+        coordinator.program_option_sources = {
+            "hw-1": {"temp": "prescribed"}, "other": {"temp": "pending"},
+        }
+        result = _run(
+            diagnostics.async_get_config_entry_diagnostics(FakeHass(coordinator), FakeEntry())
+        )
+        self.assertEqual({"temp": "prescribed"}, result["appliances"][0]["option_sources"])
+        device = FakeDevice({(DOMAIN, "hw-1")})
+        result = _run(
+            diagnostics.async_get_device_diagnostics(FakeHass(coordinator), FakeEntry(), device)
+        )
+        self.assertEqual({"temp": "prescribed"}, result["appliance"]["option_sources"])
 
 
 class CoverageExpectedAbsentTest(unittest.TestCase):
@@ -5618,7 +5883,26 @@ class EntitySourceDriftGuardTest(unittest.TestCase):
             # 621 with the quick wash and intensive switches (#112): two rows, same shape.
             # 623 with the Keep Fresh phase binary (#112): one read name,
             # `freshAirStatus`, on WM and on WD.
-            623,
+            # 635 with the stain type select and the anti-crease status switch (#138):
+            # two rows, three names each (the parameter, its startProgram. read, the
+            # write) on WM and on WD.
+            # 641 with the dryer's anti-crease and Best Ironing switches (#142): two
+            # rows, three names each, on TD.
+            # 647 with the dryer's two drying-time selects (#142): `dryTime` and
+            # `dryTimeMM`, three names each, on TD.
+            # 648 with the air conditioner's power sensor (#147): one read name,
+            # `acInput`, on AC.
+            # 650 with the oven's probe 1 target sensor and connection binary: one
+            # read name each, `tempSelEmployedProbe1` and
+            # `connectionStatusEmployedProbe1`, on OV.
+            # 654 with the washing programme's two detergent doses, read off the
+            # catalogue: one read name each, `liquidDetergentDose` and
+            # `powderDetergentDose`, on WM and on WD.
+            # 655 with the dryer's water tank full binary: one read name, `message`,
+            # on TD.
+            # 664 with the wine cellar's programme select, one row per zone: the
+            # zone's programme code read, and its code and temperature written, on WC.
+            664,
             seen,
             f"the sweep changed to {seen} names; re-measure and update this number "
             f"deliberately, naming what joined or left it",
@@ -5632,7 +5916,8 @@ class EntitySourceDriftGuardTest(unittest.TestCase):
                 "AC": {"binary_sensor", "climate", "select", "sensor", "switch"},
                 "WD": {"binary_sensor", "button", "number", "select", "sensor", "switch"},
                 "AP": {"binary_sensor", "fan", "number", "select", "sensor", "switch"},
-                "WC": {"binary_sensor", "number", "sensor", "switch"},
+                # `select` joined with the wine cellar's programme select per zone.
+                "WC": {"binary_sensor", "number", "select", "sensor", "switch"},
                 "OV": {"binary_sensor", "number", "sensor"},
                 # The hood gained its fan, light/timer switches and delay number
                 # in 5.18.0 (#83); before that it was read-only like the oven.
@@ -5760,7 +6045,7 @@ class EntitySourceDriftGuardTest(unittest.TestCase):
         # reader can never see, and a row whose domain is not a real platform
         # would never join with `by_domain`.
         domains = {"sensor", "binary_sensor", "number", "select", "switch",
-                   "button", "climate", "fan", "water_heater"}
+                   "button", "climate", "fan", "water_heater", "date", "time"}
         for entry in diagnostics._CUSTOM_ENTITY_SOURCES:
             domain, _dot, suffix = entry["tag"].partition(".")
             self.assertIn(domain, domains, entry["tag"])
@@ -5819,6 +6104,16 @@ _TABLES_OUTSIDE_COVERAGE: dict[str, str] = {
         "already carry a per-switch `switch.<key>` row in `_CUSTOM_ENTITY_SOURCES` "
         "naming each one as both read and write; walking the table would emit the same "
         "four names a second time under a tag the custom rows already own.",
+    # The heat-pump water heater's two sterilization numbers (block 5). Same shape:
+    # each WRITE sends all four sterilization keys, which no `param` field can say,
+    # so `_CUSTOM_ENTITY_SOURCES` carries `number.sterilization_interval` and
+    # `number.sterilization_temperature` with their own key read and the four written,
+    # and the HW branch of `_mapped_sets` maps the four on both axes.
+    "number._HPWH_STERILIZATION_NUMBERS":
+        "Its two keys are mapped on both axes by the HW branch of `_mapped_sets` "
+        "(`HPWH_STERILIZATION_KEYS`), and each number has a `number.<key>` row in "
+        "`_CUSTOM_ENTITY_SOURCES` naming its own key read and all four written; a "
+        "walked row would name one written key where four go out.",
 }
 
 # Planted into a clone of every table at once, then looked for in the tags
@@ -6343,10 +6638,14 @@ class AttributeTimestampTest(unittest.TestCase):
         self.assertEqual(
             keys.index("attributes") + 1, keys.index("attributes_last_update")
         )
-        # Followed by the sections that say where those values came from; the full
-        # sequence down to `commands` is pinned in StatisticsSectionTest.
+        # Then HA's own reception instants (issue #115), then the sections that say
+        # where those values came from; the full sequence down to `commands` is pinned
+        # in StatisticsSectionTest.
         self.assertEqual(
-            keys.index("attributes_last_update") + 1, keys.index("statistics")
+            keys.index("attributes_last_update") + 1, keys.index("attributes_received")
+        )
+        self.assertEqual(
+            keys.index("attributes_received") + 1, keys.index("statistics")
         )
 
     def test_every_shadow_parameter_gets_a_row(self):
@@ -6480,6 +6779,66 @@ class AttributeTimestampTest(unittest.TestCase):
         self.assertEqual(22.5, blocks["AC"]["attributes"]["tempIndoor"])
         self.assertEqual("1", blocks["AC"]["attributes"]["machMode"])
         self.assertEqual(6, blocks["AC"]["coverage"]["attributes_total"])
+
+
+class AttributeReceivedTest(unittest.TestCase):
+    """When HA was handed each value it holds, and by which road (issue #115).
+
+    The cloud stamp beside it does not follow an MQTT delta: phroc's 2026-10-03 dump
+    printed temp 54 against an 11:45:54Z stamp, though the 54 had arrived by MQTT at
+    14:05:00Z. This map is the half the stamp cannot carry.
+    """
+
+    @staticmethod
+    def _attr(value, stamp, via=None, at=None):
+        from custom_components.addhon.client.engine.attributes import HonAttribute
+
+        attribute = HonAttribute({"parNewVal": value, "lastUpdate": stamp})
+        if via == "mqtt":
+            attribute.update({"parName": "x", "parNewVal": value + "0"})
+        if at is not None:
+            attribute._received_at = at
+        return attribute
+
+    def test_the_map_sits_right_after_the_cloud_instants(self):
+        _, blocks = _entry_diag()
+        keys = list(blocks["AC"])
+        self.assertEqual(
+            keys.index("attributes_last_update") + 1, keys.index("attributes_received")
+        )
+
+    def test_each_value_says_when_and_by_which_road_it_arrived(self):
+        delta = datetime(2026, 10, 3, 14, 5, 0, tzinfo=timezone.utc)
+        loaded = datetime(2026, 10, 3, 13, 56, 15, tzinfo=timezone.utc)
+        block = _stamp_block({
+            "temp": self._attr("5", "2026-10-03T11:45:54+00:00", "mqtt", delta),
+            "tempSel": self._attr("60", "2026-10-02T20:55:41+00:00", None, loaded),
+            "plain": 7,
+        })
+        self.assertEqual(
+            {
+                "temp": {"at": "2026-10-03T14:05:00+00:00", "via": "mqtt"},
+                "tempSel": {"at": "2026-10-03T13:56:15+00:00", "via": "rest"},
+            },
+            block["attributes_received"],
+        )
+        # The cloud's own stamp is left exactly as it was.
+        self.assertEqual(
+            "2026-10-03T11:45:54+00:00", block["attributes_last_update"]["temp"]
+        )
+
+    def test_the_cap_drops_rows_and_says_so_adjacently(self):
+        stamp = "2026-10-03T11:45:54+00:00"
+        block = _stamp_block(
+            {"p%03d" % i: self._attr(str(i), stamp) for i in range(250)}
+        )
+        self.assertEqual(200, len(block["attributes_received"]))
+        self.assertTrue(block["attributes_received_truncated"])
+        keys = list(block)
+        self.assertEqual(
+            keys.index("attributes_received") + 1,
+            keys.index("attributes_received_truncated"),
+        )
 
 
 class AttributeTimestampTruncationTest(unittest.TestCase):
@@ -8670,6 +9029,37 @@ class ProgramOptionMatrixTest(unittest.TestCase):
         # Only the parameters that really declare sentinels are in the map.
         self.assertNotIn("spinSpeed", drops)
 
+    def test_the_drops_follow_the_appliance_type(self) -> None:
+        # Issue #150: the washer-dryer's dry level keeps "0" as a choice, wash-only, so a
+        # WD whose programme offers ["0", "1"] has a control and must read as settable.
+        self.assertNotIn("0", diagnostics._option_drops("WD")["dryLevel"])
+        self.assertIn("0", diagnostics._option_drops("WM")["dryLevel"])
+        self.assertIn("0", diagnostics._option_drops("TD")["dryLevel"])
+
+    def test_the_drops_import_names_home_assistant_lets_through(self) -> None:
+        # Issue #115 (phroc's debug log, 2026-10-03): HA flags every importlib.import_module
+        # on the event loop whose FIRST argument is not already in sys.modules
+        # (homeassistant/block_async_io.py, _check_import_call_allowed) and asks users to
+        # file a bug. A relative name such as ".select" is never a sys.modules key, so the
+        # warning fired on every diagnostics download even with the module long loaded.
+        for module in ("select", "switch", "number"):
+            importlib.import_module(f"custom_components.addhon.{module}")
+        seen: list[str] = []
+        real = importlib.import_module
+
+        def spy(name, package=None):
+            seen.append(name)
+            return real(name, package)
+
+        diagnostics.importlib.import_module = spy
+        try:
+            diagnostics._option_drops()
+        finally:
+            diagnostics.importlib.import_module = real
+
+        self.assertTrue(seen)
+        self.assertEqual([], [name for name in seen if name not in sys.modules])
+
     def test_a_runaway_catalogue_is_bounded_and_says_so(self) -> None:
         # PR #103 review (greptile P2). The cap cannot bite on a real appliance (the largest
         # measured catalogue is 154 categories), so the flag appearing at all means the
@@ -8945,6 +9335,16 @@ class ApplianceOptionsTest(unittest.TestCase):
         self.assertLess(keys.index("model_attributes"), keys.index("appliance_options"))
         self.assertLess(keys.index("appliance_options"), keys.index("attributes"))
         self.assertLess(keys.index("appliance_options"), keys.index("commands"))
+
+    def test_the_pushed_option_slots_follow_the_map(self):
+        # Beside the map they are checked against; None for a double without the
+        # engine property, never a fabricated {}.
+        block = _option_block(app_type="AC")
+        keys = list(block)
+        self.assertEqual(
+            "pushed_option_slots", keys[keys.index("appliance_options") + 1]
+        )
+        self.assertIsNone(block["pushed_option_slots"])
 
     def test_the_name_does_not_collide_with_the_entry_options(self):
         # `entry.options` is the config-entry toggles and has nothing to do with this.
@@ -9912,10 +10312,17 @@ class StatisticsSectionTest(unittest.TestCase):
         _, blocks = _entry_diag()
         keys = list(blocks["AC"])
         at = keys.index("attributes_last_update")
-        # `history_recovery` explains the active category of `commands` (issue #115).
+        # `history_recovery` explains the active category of `commands` (issue #115);
+        # `attributes_received` is the second half of the instants (issue #115 too).
         self.assertEqual(
-            ["statistics", "attributes_overridden", "history_recovery", "commands"],
-            keys[at + 1:at + 5],
+            [
+                "attributes_received",
+                "statistics",
+                "attributes_overridden",
+                "history_recovery",
+                "commands",
+            ],
+            keys[at + 1:at + 6],
         )
 
 
@@ -10371,6 +10778,538 @@ class HistoryRecoverySectionTest(unittest.TestCase):
         self.assertEqual({}, _option_block(empty)["history_recovery"])
 
 
+class ProgrammeNameSectionTest(unittest.TestCase):
+    """`programme_name`: why `programName` says what it says (issue #130, decision 9).
+
+    On the engine's own appliance: Lajahome's case, Denim started last from the app and
+    Cottons, on the same prCode 115, started on the panel.
+    """
+
+    def _washer(self, kind="WM"):
+        from custom_components.addhon.client import factory
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from test_follow_started_elsewhere import CloudDouble, _programme
+
+        commands = {
+            "applianceModel": {"options": {}},
+            "startProgram": {
+                "PROGRAMS.WM_WD.HQD_COTTONS": _programme("115"),
+                "PROGRAMS.WM_WD.IOT_WASH_DENIM_JEANS": _programme("115"),
+            },
+            "dictionaryId": 1,
+        }
+        history = [{"command": {
+            "commandName": "startProgram", "programName": "PROGRAMS.WM_WD.IOT_WASH_DENIM_JEANS",
+            "timestamp": "2026-10-15T08:00:00.000Z", "parameters": {"prCode": "115"}}}]
+        shadow = {"shadow": {"parameters": {
+            "prCode": {"parNewVal": "115", "lastUpdate": "2026-10-16T12:20:00Z"},
+            "machMode": {"parNewVal": "1", "lastUpdate": "2026-10-16T12:20:00Z"}}},
+            "activity": {}, "commandHistory": None}
+        self.cloud = CloudDouble(commands, history, shadow)
+        app = factory._native_engine_appliance_cls()(
+            self.cloud, {"applianceTypeName": kind, "applianceModelId": 1, "macAddress": "aa"}, zone=0
+        )
+        self.loop = asyncio.new_event_loop()
+        self.addCleanup(self.loop.close)
+        self.loop.run_until_complete(app.load_commands())
+        self.loop.run_until_complete(app.load_attributes())
+        return app
+
+    def _block(self, app, kind="WM"):
+        return diagnostics._appliance_block(
+            "id1",
+            {"appliance": app, "type": kind, "attributes": dict(app.attributes), "statistics": {}},
+        )
+
+    def test_the_recovered_start_names_the_code_at_rest(self) -> None:
+        block = self._block(self._washer())
+        keys = list(block)
+        self.assertEqual("history_recovery", keys[keys.index("programme_name") + 1])
+        self.assertEqual(
+            {"name": "iot_wash_denim_jeans", "source": "history", "activity": None,
+             "cycle_read": None},
+            block["programme_name"],
+        )
+
+    def test_a_panel_cycle_says_the_activity_named_it(self) -> None:
+        app = self._washer()
+        self.cloud.context["shadow"]["parameters"]["machMode"]["parNewVal"] = "2"
+        # The activity's values of the start's parameters are kept (issue #138): this
+        # schema has `prCode` and `temp`, not `permanentPressStatus`.
+        self.cloud.context["activity"] = {
+            "activityStarted": "2026-10-16T12:25:03Z",
+            "attributes": {"programName": "HQD_COTTONS", "channel": "appliance",
+                           "prStrDisp": "My own title", "prCode": "115", "temp": "40",
+                           "permanentPressStatus": "0"}}
+        self.loop.run_until_complete(app.load_attributes())
+        app.note_cycle_read({
+            "edge": "start", "asked_at": "2026-10-16T12:25:04+00:00",
+            "reads": [{"at": "2026-10-16T12:25:07+00:00", "settled": True}],
+            "outcome": "settled"})
+        section = self._block(app)["programme_name"]
+        self.assertEqual("hqd_cottons", section["name"])
+        self.assertEqual("activity", section["source"])
+        self.assertEqual(
+            {"programme": "HQD_COTTONS", "functional_id": None, "channel": "appliance",
+             "started": "2026-10-16T12:25:03+00:00", "execution_started": None,
+             "prCode": 115,
+             "activity_prCode": 115, "options": {"prCode": "115", "temp": "40"}},
+            section["activity"],
+        )
+        self.assertEqual("settled", section["cycle_read"]["outcome"])
+        # The start's title may be a favourite's name the user typed: never printed.
+        self.assertNotIn("My own title", json.dumps(section))
+
+    def test_the_instant_the_machine_started_is_printed(self) -> None:
+        # The cloud writes it with a space (`2026-10-10 16:11:13`) beside
+        # `activityStarted` in ISO form; parsed and re-rendered, never echoed.
+        app = self._washer()
+        self.cloud.context["shadow"]["parameters"]["machMode"]["parNewVal"] = "2"
+        self.cloud.context["activity"] = {
+            "activityStarted": "2026-10-16T12:25:03Z",
+            "activityExecutionStarted": "2026-10-16 12:25:05",
+            "attributes": {"programName": "HQD_COTTONS", "channel": "appliance",
+                           "prCode": "115"}}
+        self.loop.run_until_complete(app.load_attributes())
+        activity = self._block(app)["programme_name"]["activity"]
+        self.assertEqual("2026-10-16T12:25:05+00:00", activity["execution_started"])
+        self.assertEqual("2026-10-16T12:25:03+00:00", activity["started"])
+
+    def test_the_types_not_followed_print_nothing(self) -> None:
+        for kind in ("REF", "OV", "AC"):
+            with self.subTest(kind=kind):
+                self.assertNotIn("programme_name", self._block(self._washer(kind), kind))
+
+    def test_an_engine_without_it_prints_nothing(self) -> None:
+        self.assertNotIn(
+            "programme_name", _option_block(OptionAppliance(options={}, additional_data={}))
+        )
+
+
+class CycleLogSectionTest(unittest.TestCase):
+    """`cycle_log`: what the washer did over its last cycles (issue #138).
+
+    On the engine's own appliance, whose start schema carries the title keys a
+    favourite's name rides in (`prStr`, `prStrDisp`).
+    """
+
+    _MAC = "AA:BB:CC:12:34:56"
+
+    def setUp(self) -> None:
+        from custom_components.addhon.client.engine import cycle_log
+
+        cycle_log.forget_all()
+
+    def _washer(self, kind="WM"):
+        from custom_components.addhon.client import factory
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from test_follow_started_elsewhere import CloudDouble, _fixed, _programme
+
+        programme = _programme("115")
+        programme["parameters"] |= {"prStr": _fixed("x"), "prStrDisp": _fixed("x")}
+        commands = {
+            "applianceModel": {"options": {}},
+            "startProgram": {"PROGRAMS.WM_WD.HQD_COTTONS": programme},
+            "dictionaryId": 1,
+        }
+        context = {"shadow": {"parameters": {
+            "prCode": {"parNewVal": "115", "lastUpdate": "2026-10-16T12:20:00Z"},
+            "machMode": {"parNewVal": "1", "lastUpdate": "2026-10-16T12:20:00Z"}}},
+            "activity": {}, "commandHistory": None,
+            "lastConnEvent": {"macAddress": self._MAC, "category": "CONNECTED"}}
+        self.cloud = CloudDouble(commands, [], context)
+        app = factory._native_engine_appliance_cls()(
+            self.cloud,
+            {"applianceTypeName": kind, "applianceModelId": 1, "macAddress": self._MAC},
+            zone=0,
+        )
+        self.loop = asyncio.new_event_loop()
+        self.addCleanup(self.loop.close)
+        self.loop.run_until_complete(app.load_commands())
+        self.loop.run_until_complete(app.load_attributes())
+        return app
+
+    def _block(self, app, kind="WM"):
+        return diagnostics._appliance_block(
+            "id1",
+            {"appliance": app, "type": kind, "attributes": dict(app.attributes), "statistics": {}},
+        )
+
+    def _cycle(self, app):
+        """A start from the app, with a favourite's title and the account in its activity."""
+        self.cloud.context["shadow"]["parameters"]["machMode"]["parNewVal"] = "2"
+        self.cloud.context["activity"] = {
+            "activityStarted": "2026-10-16T12:25:03Z", "macAddress": self._MAC,
+            "attributes": {"programName": "HQD_COTTONS", "channel": "mobileApp",
+                           "prCode": "115", "temp": "40", "prStr": "My own title",
+                           "prStrDisp": "My%20own%20title", "principalUserId": "acct-0000-test",
+                           "mobileId": "phone-0000-test"}}
+        self.loop.run_until_complete(app.load_attributes(reason="cycle_read"))
+
+    def test_the_section_sits_right_before_programme_name(self) -> None:
+        keys = list(self._block(self._washer()))
+        self.assertEqual("programme_name", keys[keys.index("cycle_log") + 1])
+
+    def test_the_types_not_followed_print_nothing(self) -> None:
+        for kind in ("AC", "REF"):
+            with self.subTest(kind=kind):
+                self.assertNotIn("cycle_log", self._block(self._washer(kind), kind))
+        self.assertNotIn(
+            "cycle_log", _option_block(OptionAppliance(options={}, additional_data={}))
+        )
+
+    def test_a_snapshot_that_raises_omits_the_section(self) -> None:
+        app = self._washer()
+
+        def boom():
+            raise RuntimeError("broken log")
+
+        app.cycle_log.snapshot = boom
+        block = self._block(app)
+        self.assertNotIn("cycle_log", block)
+        self.assertIn("programme_name", block)
+
+    def test_the_events_are_rendered(self) -> None:
+        from custom_components.addhon.client.engine.cycle_log import ShadowRow
+
+        app = self._washer()
+        self._cycle(app)
+        app.cycle_log.shadow("mqtt", [ShadowRow("stainType", "19", "19", False, "0")],
+                             cloud_at="2026-10-16T12:25:07.5Z", event_id=9)
+        app.cycle_log.command(name="startProgram", programme="HQD_COTTONS",
+                              sent="2026-10-16T12:25:01.000Z", outcome="rejected", code="7")
+        section = self._block(app)["cycle_log"]
+        self.assertEqual(1, section["sessions"])
+        self.assertEqual({}, section["dropped"])
+        kinds = [event["kind"] for event in section["events"]]
+        self.assertEqual(["session", "context", "shadow", "context", "shadow", "command"], kinds)
+        context = section["events"][3]
+        self.assertEqual("cycle_read", context["reason"])
+        activity = context["summary"]["activity"]
+        self.assertEqual("2026-10-16T12:25:03+00:00", activity["activityStarted"])
+        self.assertEqual({"programName": "HQD_COTTONS", "channel": "mobileApp",
+                          "prCode": "115", "temp": "40"}, activity["attributes"])
+        push = section["events"][4]
+        self.assertEqual(
+            {"road": "mqtt", "cloud_at": "2026-10-16T12:25:07.500000+00:00", "event_id": "9",
+             "rows": [{"key": "stainType", "before": "19", "after": "19", "refused": True,
+                       "cloud_from": "0"}]},
+            {k: push[k] for k in ("road", "cloud_at", "event_id", "rows")},
+        )
+        # HA's own instants, to the millisecond.
+        self.assertRegex(push["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{3}000)?\+00:00$")
+        command = section["events"][5]
+        self.assertEqual(
+            {"name": "startProgram", "programme": "HQD_COTTONS",
+             "sent": "2026-10-16T12:25:01+00:00", "outcome": "rejected", "result_code": "7"},
+            {k: command[k] for k in ("name", "programme", "sent", "outcome", "result_code")},
+        )
+
+    def test_a_command_follow_up_is_rendered(self) -> None:
+        app = self._washer()
+        log = app.cycle_log
+        for sent in ("2026-10-16T12:25:01.000Z", "2026-10-16T12:30:00.000Z"):
+            log.command(name="startProgram", programme="HQD_COTTONS", sent=sent,
+                        outcome="accepted")
+        log.command_outcome({
+            "command": {"timestamp": "2026-10-16T12:25:01.000Z",
+                        "transactionId": f"{self._MAC}_2026-10-16T12:25:01.000Z"},
+            "timestampAccepted": "2026-10-16T12:25:01.6Z",
+            "timestampExecuted": "2026-10-16T12:25:03.1Z",
+        })
+        # Not executed 60 s after the send, on Home Assistant's clock.
+        clock = log._clock
+        log._clock = lambda: clock() + 61
+        log.command_outcome({
+            "command": {"timestamp": "2026-10-16T12:30:00.000Z"},
+            "timestampAccepted": "2026-10-16T12:30:00.6Z",
+        })
+        section = self._block(app)["cycle_log"]
+        executed, not_executed = [
+            e for e in section["events"]
+            if e["kind"] == "command" and e["outcome"] != "accepted"
+        ]
+        self.assertEqual(
+            {"name": "startProgram", "sent": "2026-10-16T12:25:01+00:00",
+             "outcome": "executed", "executed_at": "2026-10-16T12:25:03.100000+00:00",
+             "delay_s": 2},
+            {k: executed[k] for k in ("name", "sent", "outcome", "executed_at", "delay_s")},
+        )
+        self.assertEqual("not_executed", not_executed["outcome"])
+        self.assertNotIn("executed_at", not_executed)
+        self.assertNotIn("AA:BB:CC", json.dumps(section))
+
+    def test_a_follow_up_from_the_push_is_rendered_with_its_source(self) -> None:
+        from custom_components.addhon.client.engine.cycle_log import ShadowRow
+
+        app = self._washer()
+        log = app.cycle_log
+        log.command(name="pauseProgram", programme=None, sent="2026-10-16T12:25:01.000Z",
+                    outcome="accepted")
+        log.shadow("mqtt", [ShadowRow("pause", "1", "1", False, "0")],
+                   cloud_at="2026-10-16T12:25:03.1Z", event_id="31")
+        section = self._block(app)["cycle_log"]
+        [executed] = [
+            e for e in section["events"]
+            if e["kind"] == "command" and e["outcome"] == "executed"
+        ]
+        self.assertEqual(
+            {"name": "pauseProgram", "sent": "2026-10-16T12:25:01+00:00",
+             "outcome": "executed", "executed_at": "2026-10-16T12:25:03.100000+00:00",
+             "delay_s": 2, "by": "push"},
+            {k: executed[k] for k in ("name", "sent", "outcome", "executed_at", "delay_s",
+                                      "by")},
+        )
+
+    def test_the_estimated_duration_of_a_start_is_rendered(self) -> None:
+        app = self._washer()
+        app.cycle_log.command(name="startProgram", programme="HQD_COTTONS",
+                              sent="2026-10-16T12:25:01.000Z", outcome="accepted",
+                              estimated_min=86)
+        app.cycle_log.command(name="startProgram", programme="HQD_COTTONS",
+                              sent="2026-10-16T12:26:01.000Z", outcome="accepted",
+                              estimated_min=None)
+        section = self._block(app)["cycle_log"]
+        starts = [e for e in section["events"] if e["kind"] == "command"]
+        self.assertEqual([86, None], [e["estimated_min"] for e in starts])
+
+    def test_the_instant_the_machine_started_is_rendered_in_either_form(self) -> None:
+        for raw, rendered in (("2026-10-16 12:25:05", "2026-10-16T12:25:05+00:00"),
+                              ("2026-10-16T12:25:05Z", "2026-10-16T12:25:05+00:00"),
+                              ("not an instant", None)):
+            with self.subTest(raw=raw):
+                app = self._washer()
+                self.cloud.context["shadow"]["parameters"]["machMode"]["parNewVal"] = "2"
+                self.cloud.context["activity"] = {
+                    "activityStarted": "2026-10-16T12:25:03Z",
+                    "activityExecutionStarted": raw,
+                    "attributes": {"programName": "HQD_COTTONS", "prCode": "115"}}
+                self.loop.run_until_complete(app.load_attributes(reason="cycle_read"))
+                section = self._block(app)["cycle_log"]
+                context = [e for e in section["events"] if e["kind"] == "context"][-1]
+                self.assertEqual(
+                    rendered, context["summary"]["activity"]["activityExecutionStarted"]
+                )
+
+    def test_statistics_events_are_rendered(self) -> None:
+        app = self._washer()
+        app.cycle_log.statistics(
+            new_rows=[{"current": "0.4", "max": "1", "date": "2026-10-29", "extra": "x"},
+                      {"current": "0.5", "max": "1", "date": "not a date"}],
+            changed={"programsCounter": ("41", "42"), "serialNumber": ("SN-0001", "SN-0002"),
+                     "unit.serialNumber": ("SN-0003", "SN-0004"),
+                     "temperatureUsage.temp40": (None, "3")},
+        )
+        section = self._block(app)["cycle_log"]
+        [event] = [e for e in section["events"] if e["kind"] == "statistics"]
+        self.assertEqual(
+            [{"current": "0.4", "max": "1", "date": "2026-10-29T00:00:00+00:00"},
+             {"current": "0.5", "max": "1", "date": None}],
+            event["new_rows"],
+        )
+        # A key `_redact` knows is blanked whole by it; one a map carried is blanked by
+        # the event itself, `_redact` reading only the dotted key.
+        self.assertEqual(
+            {"programsCounter": {"before": "41", "after": "42"},
+             "serialNumber": "***",
+             "unit.serialNumber": {"before": "***", "after": "***"},
+             "temperatureUsage.temp40": {"before": None, "after": "3"}},
+            event["changed"],
+        )
+        self.assertNotIn("SN-000", json.dumps(section))
+
+    def test_entity_events_are_rendered_and_a_favourite_masked(self) -> None:
+        from unittest import mock
+
+        app = self._washer()
+        app.cycle_log.entity(key="opt_permanent_press", old="off", new="on")
+        app.cycle_log.entity(key="program_name", old="Cottons", new="Lana delicata")
+        with mock.patch.object(diagnostics, "favourite_names", lambda appliance: ["Lana delicata"]):
+            section = self._block(app)["cycle_log"]
+        events = [e for e in section["events"] if e["kind"] == "entity"]
+        self.assertEqual(
+            [{"key": "opt_permanent_press", "before": "off", "after": "on"},
+             {"key": "program_name", "before": "Cottons", "after": "<favourite 1>"}],
+            [{k: e[k] for k in ("key", "before", "after")} for e in events],
+        )
+        self.assertNotIn("Lana", json.dumps(section))
+
+    def test_a_long_favourite_name_never_reaches_the_dump_through_an_entity(self) -> None:
+        # Through the setup's own listener: a favourite's name of 80 characters,
+        # published by `sensor.program_name`, is in the block neither whole nor cut.
+        from unittest import mock
+
+        from custom_components import addhon
+        from custom_components.addhon import ref_programs
+
+        name = "Delicati della nonna lavati a mano " + "x" * 45
+        app = self._washer()
+        registry = types.SimpleNamespace(
+            async_get_entity_id=lambda domain, platform, unique_id:
+            "sensor.wm_programme" if unique_id == "id1_program_name" else None
+        )
+        tracked = []
+        event = types.ModuleType("homeassistant.helpers.event")
+        event.async_track_state_change_event = (
+            lambda hass, ids, action: tracked.append(action) or (lambda: None)
+        )
+        helpers = sys.modules["homeassistant.helpers"]
+        entry = types.SimpleNamespace(async_on_unload=lambda func: None)
+        favourites = lambda appliance: {name}  # noqa: E731
+        with mock.patch.dict(sys.modules, {"homeassistant.helpers.event": event}), \
+                mock.patch.object(helpers, "event", event, create=True), \
+                mock.patch.object(helpers.entity_registry, "async_get",
+                                  lambda hass: registry, create=True), \
+                mock.patch.object(sys.modules["homeassistant.core"], "callback",
+                                  lambda func: func, create=True), \
+                mock.patch.object(ref_programs, "favourite_names", favourites), \
+                mock.patch.object(diagnostics, "favourite_names", favourites):
+            addhon._track_cycle_entities(
+                types.SimpleNamespace(), entry, {"id1": {"type": "WM", "appliance": app}}
+            )
+            [action] = tracked
+            state = types.SimpleNamespace(state=name)
+            action(types.SimpleNamespace(data={
+                "entity_id": "sensor.wm_programme",
+                "old_state": types.SimpleNamespace(state="Cottons"), "new_state": state,
+            }))
+            blob = json.dumps(self._block(app))
+        self.assertIn('"key": "program_name"', blob)
+        for piece in (name, name[:64], name[:20], "nonna"):
+            with self.subTest(piece=piece):
+                self.assertNotIn(piece, blob)
+
+    def test_the_section_carries_the_phases(self) -> None:
+        from custom_components.addhon.client.engine.cycle_log import ShadowRow
+
+        app = self._washer()
+        app.cycle_log.shadow("mqtt", [ShadowRow("machMode", "1", "2", True),
+                                      ShadowRow("prPhase", "0", "1", True)])
+        section = self._block(app)["cycle_log"]
+        self.assertEqual([("2", "1")],
+                         [(row["machMode"], row["prPhase"]) for row in section["phases"]])
+        self.assertEqual(["phases", "events"], list(section)[-2:])
+        json.dumps(section)
+
+    def test_a_row_named_like_an_identity_key_is_blanked(self) -> None:
+        # `_redact` works on dict keys, and a shadow row prints the parameter's name as a
+        # VALUE: the rows must blank what an identity-named parameter holds themselves.
+        from custom_components.addhon.client.engine.cycle_log import ShadowRow
+
+        app = self._washer()
+        self._cycle(app)
+        app.cycle_log.shadow("rest", [
+            ShadowRow("serialNumber", "SN-0001", "SN-0002", True, "SN-0000"),
+            ShadowRow("code", "C-1", "C-2", True),
+            ShadowRow("stainType", "1", "2", True, "0"),
+        ])
+        rows = [e for e in self._block(app)["cycle_log"]["events"]
+                if e["kind"] == "shadow"][-1]["rows"]
+        by_key = {row["key"]: row for row in rows}
+        for name in ("serialNumber", "code"):
+            with self.subTest(name=name):
+                self.assertEqual("***", by_key[name]["before"])
+                self.assertEqual("***", by_key[name]["after"])
+        self.assertEqual("***", by_key["serialNumber"]["cloud_from"])
+        self.assertEqual(("1", "2", "0"), (by_key["stainType"]["before"],
+                                           by_key["stainType"]["after"],
+                                           by_key["stainType"]["cloud_from"]))
+        blob = json.dumps(self._block(app)["cycle_log"])
+        for text in ("SN-000", "C-1", "C-2"):
+            with self.subTest(text=text):
+                self.assertNotIn(text, blob)
+
+    def test_no_mac_account_or_favourite_name_in_the_block(self) -> None:
+        from custom_components.addhon.client.engine.cycle_log import ShadowRow
+
+        app = self._washer()
+        self._cycle(app)
+        # Neither in the options the cycle was started with...
+        self.assertEqual({"prCode": "115", "temp": "40"}, dict(app.cycle_activity.options))
+        app.cycle_log.shadow("mqtt", [ShadowRow("machMode", "2", f"x{self._MAC}", True)])
+        block = self._block(app)
+        blob = json.dumps(block)
+        self.assertIn('"cycle_log"', blob)
+        # ...nor the MAC, the account or the phone anywhere in the dump...
+        for text in ("12:34:56", "acct-0000", "phone-0000"):
+            with self.subTest(text=text):
+                self.assertNotIn(text, blob)
+        # ...nor the title in the log or the programme's section. (`attributes.activity`
+        # prints the activity whole, as before this log; `_mask_favourites` covers the
+        # title there only when it is spelled as the favourite is.)
+        section = json.dumps([block["cycle_log"], block["programme_name"]])
+        for text in ("My own title", "My%20own"):
+            with self.subTest(text=text):
+                self.assertNotIn(text, section)
+
+
+class CyclePhasesTest(unittest.TestCase):
+    """`cycle_log.phases`: one row each time `machMode` or `prPhase` moved, rebuilt from
+    the shadow events at dump time, with what the other keys held then (issue #138: the
+    phase after the end is named by `prPhase`, never by `machMode` 7)."""
+
+    _AT = 1_793_000_000.0
+    _KEYS = ("remainingTimeMM", "currentWaterUsed", "currentElectricityUsed", "temp",
+             "freshAirStatus", "doorLockStatus", "loosenStatus", "antiCreaseStatus",
+             "stainType")
+
+    def _events(self):
+        def shadow(seq, *rows, **fields):
+            return {"seq": seq, "at": self._AT + seq, "kind": "shadow", "road": "mqtt",
+                    "rows": [dict(zip(("key", "before", "after"), row[:3]), **row[3])
+                             if len(row) > 3 else dict(zip(("key", "before", "after"), row))
+                             for row in rows], **fields}
+
+        return [
+            {"seq": 1, "at": self._AT + 1, "kind": "session", "session": 1},
+            shadow(2, ("machMode", "1", "2"), ("prPhase", "0", "1"),
+                   ("remainingTimeMM", "60", "59"), ("temp", "40", "40", {"same": True})),
+            {"seq": 3, "at": self._AT + 3, "kind": "command", "name": "startProgram"},
+            # A run of counter steps: what it ended on is what the next phase sees.
+            shadow(4, ("currentWaterUsed", "0", "5"), ("remainingTimeMM", "59", "30"),
+                   until=self._AT + 40, steps=3),
+            # Refused by the shield of our own write: the shadow did not take it.
+            shadow(5, ("stainType", "0", "19", {"refused": True})),
+            # The same phase pushed again is not a new phase.
+            shadow(6, ("prPhase", "1", "1", {"same": True})),
+            shadow(7, ("freshAirStatus", None, "1"), resumed=True, road="rest"),
+            shadow(8, ("machMode", "2", "7"), ("prPhase", "1", "24"),
+                   ("antiCreaseStatus", "0", "1")),
+            "not an event",
+            {"seq": 9, "kind": "shadow", "rows": "not rows"},
+        ]
+
+    def test_one_row_per_phase_with_what_the_shadow_held(self) -> None:
+        nulls = dict.fromkeys(self._KEYS)
+        expected = [
+            {"seq": 2, "at": diagnostics._log_at(self._AT + 2), "machMode": "2",
+             "prPhase": "1", **nulls, "remainingTimeMM": "59", "temp": "40"},
+            {"seq": 8, "at": diagnostics._log_at(self._AT + 8), "machMode": "7",
+             "prPhase": "24", **nulls, "remainingTimeMM": "30", "currentWaterUsed": "5",
+             "temp": "40", "freshAirStatus": "1", "antiCreaseStatus": "1"},
+        ]
+        self.assertEqual(expected, diagnostics._log_phases(self._events()))
+        # In `seq` order whatever order the list came in.
+        self.assertEqual(expected, diagnostics._log_phases(list(reversed(self._events()))))
+        json.dumps(diagnostics._log_phases(self._events()))
+
+    def test_the_first_value_seen_opens_a_row(self) -> None:
+        events = [{"seq": 1, "at": self._AT, "kind": "shadow", "road": "mqtt",
+                   "rows": [{"key": "machMode", "before": "1", "after": "1", "same": True}]}]
+        [row] = diagnostics._log_phases(events)
+        self.assertEqual(("1", None), (row["machMode"], row["prPhase"]))
+
+    def test_values_are_bounded_text(self) -> None:
+        events = [{"seq": 1, "at": self._AT, "kind": "shadow", "road": "mqtt",
+                   "rows": [{"key": "machMode", "before": "1", "after": "2"},
+                            {"key": "temp", "before": None, "after": "9" * 200}]}]
+        [row] = diagnostics._log_phases(events)
+        self.assertEqual(64, len(row["temp"]))
+        self.assertEqual([], diagnostics._log_phases(None))
+
+
 def _history_entry(timestamp=None, accepted=None, name="startProgram", **parameters):
     """One `/history` row in the shape the cloud sends (tests/fixtures/ref_10136)."""
     command = {"commandName": name, "parameters": dict(parameters)}
@@ -10414,10 +11353,28 @@ class CommandHistorySectionTest(unittest.TestCase):
         for state, section in sections.items():
             with self.subTest(state=state):
                 self.assertEqual(state, section["state"])
-                self.assertEqual({"state", "total", "shown", "entries"}, set(section))
+                self.assertEqual(
+                    ["state", "total", "shown", "at", "refresh", "entries"],
+                    list(section),
+                )
         self.assertEqual(
             "unreadable", self._section(_history_appliance("not a list"))["state"]
         )
+
+    def test_the_list_says_when_it_was_read_and_how_the_re_read_went(self):
+        # Issues #112/#115: a list read at setup was 42 h old in Lajahome's dump and
+        # missed the two starts it was opened to show; nothing in the section said so.
+        appliance = _history_appliance([_history_entry()])
+        appliance.command_history_at = datetime(2026, 10, 2, 16, 5, 32, tzinfo=timezone.utc)
+        appliance.command_history_refresh = "TimeoutError"
+        section = self._section(appliance)
+        self.assertEqual("2026-10-02T16:05:32+00:00", section["at"])
+        self.assertEqual("TimeoutError", section["refresh"])
+
+    def test_an_engine_without_the_instant_prints_nulls(self):
+        section = self._section(_history_appliance([_history_entry()]))
+        self.assertIsNone(section["at"])
+        self.assertIsNone(section["refresh"])
 
     def test_newest_first_whatever_order_the_cloud_sends(self):
         history = [
@@ -10587,6 +11544,52 @@ class LastCommandDeliveryTest(unittest.TestCase):
         )
         self.assertEqual("unknown", section["verdict"])
         self.assertEqual(-6408.9, section["gap_s"])
+        self.assertEqual("slot", section["source"])
+
+    def _with_history(self, slot, *rows):
+        return _option_block(_history_appliance(list(rows)), attributes=slot)[
+            "last_command_delivery"
+        ]
+
+    def test_a_slot_read_before_the_execution_takes_the_history_row(self):
+        # robmoss2k, issue #99 beta11: the poll right after the send read the slot
+        # between acceptance and execution, then only MQTT followed, so the slot kept
+        # the executed instant of September. The `/history` row re-read at dump time
+        # carries the same command with both instants.
+        row = _history_entry(
+            "2026-10-12T12:17:10.762Z", "2026-10-12T12:17:12.1Z", dryTime="0"
+        )
+        row["timestampExecuted"] = "2026-10-12T12:17:13.0Z"
+        section = self._with_history(
+            _slot("2026-10-12T12:17:12.1Z", "2026-09-17T15:38:39.2Z"), row
+        )
+        self.assertEqual("delivered", section["verdict"])
+        self.assertEqual(0.9, section["gap_s"])
+        self.assertEqual("history", section["source"])
+        self.assertEqual("2026-10-12T12:17:12.100000+00:00", section["accepted"])
+        self.assertEqual("2026-10-12T12:17:13+00:00", section["executed"])
+
+    def test_a_history_row_of_another_command_leaves_the_slot_alone(self):
+        row = _history_entry("2026-09-23T07:21:58.0Z", "2026-09-23T07:21:59.0Z")
+        row["timestampExecuted"] = "2026-09-23T07:22:00.0Z"
+        section = self._with_history(
+            _slot("2026-09-23T09:08:48.9Z", "2026-09-23T07:22:00.0Z"), row
+        )
+        self.assertEqual("unknown", section["verdict"])
+        self.assertEqual(-6408.9, section["gap_s"])
+        self.assertEqual("slot", section["source"])
+
+    def test_a_matching_row_without_its_executed_instant_leaves_the_slot_alone(self):
+        for executed in (None, "junk"):
+            with self.subTest(executed=executed):
+                row = _history_entry(None, "2026-10-12T12:17:12.1Z")
+                if executed is not None:
+                    row["timestampExecuted"] = executed
+                section = self._with_history(
+                    _slot("2026-10-12T12:17:12.1Z", "2026-09-17T15:38:39.2Z"), row
+                )
+                self.assertEqual("slot", section["source"])
+                self.assertEqual("2026-09-17T15:38:39.200000+00:00", section["executed"])
 
     def test_the_same_keys_in_every_state(self):
         class Raising(dict):
@@ -10611,7 +11614,7 @@ class LastCommandDeliveryTest(unittest.TestCase):
                 _slot("2026-09-29T11:13:11.8Z", "2026-09-29T11:13:12.5Z")
             ),
         }
-        keys = {"accepted", "executed", "gap_s", "verdict", "caveat"}
+        keys = {"accepted", "executed", "gap_s", "verdict", "source", "caveat"}
         for state, section in sections.items():
             with self.subTest(state=state):
                 self.assertEqual(keys, set(section))
@@ -10651,6 +11654,212 @@ class LastCommandDeliveryTest(unittest.TestCase):
         section = json.loads(json.dumps(block))["last_command_delivery"]
         self.assertEqual("2026-09-29T11:13:11.800000+00:00", section["accepted"])
         self.assertEqual("2026-09-29T11:13:12.500000+00:00", section["executed"])
+
+
+class CommandPayloadSectionTest(unittest.TestCase):
+    """`command_payload`: each top-level key of the commands payload and its fate.
+
+    From the lucasgiovanny/addhOn fork (decision F5 of 2026-10-06): an entry that is
+    neither a command nor categories used to vanish without a trace.
+    """
+
+    def _block(self, census):
+        appliance = OptionAppliance(options={}, additional_data={})
+        if census is not _UNSET:
+            appliance.command_payload = census
+        return _option_block(appliance)
+
+    def test_the_census_is_printed_as_the_engine_recorded_it(self):
+        census = {"settings": "command", "dictionaryId": "additional_data", "x": "unparsed"}
+        self.assertEqual(census, self._block(census)["command_payload"])
+
+    def test_an_engine_without_the_census_prints_null_not_an_empty_map(self):
+        self.assertIsNone(self._block(_UNSET)["command_payload"])
+
+    def test_it_sits_between_the_catalog_options_and_the_delivery_verdict(self):
+        keys = list(self._block({"settings": "command"}))
+        self.assertEqual(
+            keys.index("command_payload") + 1, keys.index("last_command_delivery")
+        )
+        self.assertLess(keys.index("appliance_options"), keys.index("command_payload"))
+
+    def test_a_runaway_payload_is_bounded_and_says_so(self):
+        cap = diagnostics._COMMAND_PAYLOAD_MAX_ROWS
+        block = self._block({f"k{i:04d}": "unparsed" for i in range(cap + 3)})
+        self.assertEqual(cap, len(block["command_payload"]))
+        self.assertTrue(block["command_payload_truncated"])
+
+
+
+def _session_constant(name: str):
+    """A module-level str constant of client/session.py, parsed and never imported."""
+    source = (
+        REPO_ROOT / "custom_components" / "addhon" / "client" / "session.py"
+    ).read_text(encoding="utf-8")
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
+            if name in {t.id for t in node.targets if isinstance(t, ast.Name)}:
+                return node.value.value
+    return None
+
+
+class _UnconnectedClient(_FetchClient):
+    """A client double carrying the #149 records and a probe."""
+
+    def __init__(self, hass, records, probe_result=None, probe_raises=False) -> None:
+        super().__init__({"outcome": "ok", "count": 1})
+        self._hass = hass
+        self.setup_unconnected = records
+        self._probe_result = probe_result
+        self._probe_raises = probe_raises
+        self.probe_calls = 0
+
+    def probe_wine_cellar_sync(self):
+        self.probe_calls += 1
+        if not self._hass.in_executor_job:
+            raise AssertionError("cellar probe ran outside the executor")
+        if self._probe_raises:
+            raise TimeoutError("watchdog")
+        return self._probe_result
+
+
+class UnconnectedAppliancesDiagnosticsTest(unittest.TestCase):
+    """Issue #149: the `unconnected_appliances` block and its wine-cellar probe."""
+
+    VWC = {
+        "reason": "virtual_wine_cellar",
+        "applianceTypeName": "WC",
+        "modelName": "VWC 20",
+        "series": "virtualWineCellar",
+        "applianceStatus": 1,
+        "serialNumber": "3400477820460000",
+        "keys": ["applianceTypeName", "macAddress", "modelName", "nick name!"],
+        "attribute_keys": ["seriesVersion"],
+    }
+
+    PROBE = {
+        "state": "recorded",
+        "wines": {
+            "outcome": "ok",
+            "status": 200,
+            "shape": {
+                "type": "object",
+                "keys": {
+                    "payload": {
+                        "type": "object",
+                        "keys": {
+                            "wines": {
+                                "type": "list",
+                                "len": 2,
+                                "item": {
+                                    "type": "object",
+                                    "keys": {"name": "str", "quantity": "int"},
+                                },
+                            }
+                        },
+                    },
+                    "Chateau Margaux 2010": "str",
+                    "Merlot": "str",
+                },
+                "other_keys": 3,
+                "other_types": {"str": 2, "object": 1, "SECRET": 4},
+            },
+            "wines_path": "payload.wines",
+            "wines_count": 2,
+            "first_wine": {"quantity": 3, "price": "str", "zone": 1},
+        },
+        "bottles_count": {
+            "outcome": "ok",
+            "status": 200,
+            "shape": {
+                "type": "object",
+                "keys": {"payload": {"type": "object", "keys": {
+                    "total": {"type": "int", "value": 5}}}},
+            },
+        },
+    }
+
+    def _block(self, records, **kw):
+        hass = _CatalogHass()
+        client = _UnconnectedClient(hass, records, **kw)
+        hass.data[DOMAIN]["e1"]["client"] = client
+        dump = _run(diagnostics.async_get_config_entry_diagnostics(hass, FakeEntry()))
+        return dump["unconnected_appliances"], client
+
+    def test_drift_guards_against_the_session(self) -> None:
+        self.assertEqual(
+            _session_constant("VIRTUAL_WINE_CELLAR_SERIAL"),
+            diagnostics._VIRTUAL_WINE_CELLAR_SERIAL,
+        )
+        self.assertTrue(
+            diagnostics._UNCONNECTED_REASONS <= set(diagnostics._FETCH_SKIP_REASONS)
+        )
+
+    def test_vwc_row_and_probe_are_rebuilt_and_bounded(self) -> None:
+        block, client = self._block([dict(self.VWC)], probe_result=self.PROBE)
+        self.assertEqual("recorded", block["state"])
+        (row,) = block["entries"]
+        self.assertEqual("virtual_wine_cellar", row["reason"])
+        self.assertEqual("VWC 20", row["modelName"])
+        self.assertEqual("3400477820460000", row["serialNumber"])
+        self.assertNotIn("nick name!", row["keys"])
+        probe = block["cellar_probe"]
+        self.assertEqual(1, client.probe_calls)
+        self.assertEqual("recorded", probe["state"])
+        wines = probe["wines"]
+        self.assertEqual(2, wines["wines_count"])
+        self.assertEqual({"quantity": 3, "price": "str", "zone": 1}, wines["first_wine"])
+        self.assertNotIn("Chateau Margaux 2010", json.dumps(block))
+        self.assertNotIn("Merlot", json.dumps(block))
+        self.assertNotIn("SECRET", json.dumps(block))
+        self.assertEqual({"object": 1, "str": 2}, wines["shape"]["other_types"])
+        self.assertEqual(
+            {"type": "int", "value": 5},
+            probe["bottles_count"]["shape"]["keys"]["payload"]["keys"]["total"],
+        )
+
+    def test_a_foreign_serial_and_foreign_tokens_do_not_pass(self) -> None:
+        record = {
+            **self.VWC,
+            "serialNumber": "SN-PRIVATE",
+            "modelName": "AA:BB:CC:DD:EE:FF",
+        }
+        probe = {
+            "state": "recorded",
+            "wines": {"outcome": "SECRET", "status": 99999, "code": "free text",
+                      "wines_path": "payload.secret", "shape": "SECRET"},
+            "bottles_count": "not a mapping",
+        }
+        block, _ = self._block([record], probe_result=probe)
+        text = json.dumps(block)
+        self.assertNotIn("SN-PRIVATE", text)
+        self.assertNotIn("AA:BB:CC:DD:EE:FF", text)
+        self.assertNotIn("SECRET", text)
+        self.assertNotIn("free text", text)
+        wines = block["cellar_probe"]["wines"]
+        self.assertEqual("other", wines["outcome"])
+        self.assertIsNone(wines["status"])
+        self.assertEqual("other", wines["wines_path"])
+
+    def test_no_vwc_no_probe(self) -> None:
+        record = {**self.VWC, "reason": "inventory_only", "applianceTypeName": "REF"}
+        record.pop("serialNumber")
+        block, client = self._block([record])
+        self.assertEqual(0, client.probe_calls)
+        self.assertIsNone(block["cellar_probe"])
+        self.assertEqual("inventory_only", block["entries"][0]["reason"])
+
+    def test_a_failing_probe_degrades(self) -> None:
+        block, _ = self._block([dict(self.VWC)], probe_raises=True)
+        self.assertEqual({"state": "unreadable"}, block["cellar_probe"])
+
+    def test_no_client(self) -> None:
+        hass = FakeHass(FakeCoordinator({}))
+        dump = _run(diagnostics.async_get_config_entry_diagnostics(hass, FakeEntry()))
+        self.assertEqual(
+            {"state": "client_absent", "entries": [], "cellar_probe": None},
+            dump["unconnected_appliances"],
+        )
 
 
 if __name__ == "__main__":

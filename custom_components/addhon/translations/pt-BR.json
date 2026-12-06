@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Entre com sua conta hOn",
-        "description": "Insira as credenciais do app Haier hOn. O mesmo e-mail e senha que você usa no aplicativo.\n\n⚠️ Esta integração não é oficial e usa a API hOn sem autorização da Haier.",
+        "description": "Insira as credenciais do app Haier hOn. O mesmo e-mail e senha que você usa no aplicativo.\n\nEsta integração não é oficial e usa a API hOn sem autorização da Haier.",
         "data": {
           "email": "E-mail",
           "password": "Senha",
@@ -164,6 +164,12 @@
   "device": {
     "diagnostics": {
       "name": "Diagnóstico do addhOn"
+    },
+    "lc_washer": {
+      "name": "{name} Lavadora"
+    },
+    "lc_dryer": {
+      "name": "{name} Secadora"
     }
   },
   "entity": {
@@ -735,6 +741,42 @@
           "sterilizing": "Esterilizando",
           "working": "Funcionando"
         }
+      },
+      "anti_crease_time": {
+        "name": "Tempo antirrugas"
+      },
+      "ac_power": {
+        "name": "Potência do ar-condicionado"
+      },
+      "eco_index": {
+        "name": "Índice eco"
+      },
+      "water_efficiency": {
+        "name": "Eficiência hídrica"
+      },
+      "water_saving": {
+        "name": "Economia de água"
+      },
+      "liquid_detergent_dose": {
+        "name": "Dose de detergente líquido"
+      },
+      "powder_detergent_dose": {
+        "name": "Dose de detergente em pó"
+      },
+      "probe_target_temp_1": {
+        "name": "Temperatura alvo da sonda 1"
+      },
+      "eco_window": {
+        "name": "Período eco"
+      },
+      "compressor_energy": {
+        "name": "Energia do compressor"
+      },
+      "heater_energy": {
+        "name": "Energia da resistência elétrica"
+      },
+      "heat_produced": {
+        "name": "Calor produzido"
       }
     },
     "binary_sensor": {
@@ -766,16 +808,16 @@
         "name": "Pré-aquecimento"
       },
       "extra_dry": {
-        "name": "Extra seco"
+        "name": "Secagem extra em uso"
       },
       "half_load": {
-        "name": "Meia carga"
+        "name": "Meia carga em uso"
       },
       "auto_open_door": {
-        "name": "Abertura automática da porta"
+        "name": "Abertura automática da porta em uso"
       },
       "eco_express": {
-        "name": "Eco express"
+        "name": "Eco express em uso"
       },
       "night_wash": {
         "name": "Lavagem noturna"
@@ -974,17 +1016,35 @@
       },
       "keep_fresh": {
         "name": "Manter fresco"
+      },
+      "pause": {
+        "name": "Em pausa"
+      },
+      "auto_detergent": {
+        "name": "Dosagem automática de detergente"
+      },
+      "auto_softener": {
+        "name": "Dosagem automática de amaciador"
+      },
+      "water_tank_full": {
+        "name": "Reservatório de água cheio"
+      },
+      "probe_connected_1": {
+        "name": "Sonda 1 conectada"
+      },
+      "add_dish": {
+        "name": "Adição de louça possível"
       }
     },
     "switch": {
       "sleep": {
-        "name": "Modo dormir"
+        "name": "Modo noturno"
       },
       "mute": {
-        "name": "Mudo"
+        "name": "Modo Silencioso"
       },
       "eco": {
-        "name": "Eco"
+        "name": "Som das teclas"
       },
       "rapid": {
         "name": "Rápido"
@@ -1126,6 +1186,18 @@
       },
       "tabs": {
         "name": "Pastilhas 3 em 1"
+      },
+      "sterilization_schedule": {
+        "name": "Esterilização programada"
+      },
+      "eco_mode": {
+        "name": "Modo ECO"
+      },
+      "anti_crease_status": {
+        "name": "Antirrugas"
+      },
+      "best_ironing": {
+        "name": "Passar fácil"
       }
     },
     "date": {
@@ -1138,22 +1210,22 @@
     },
     "number": {
       "target_temp_zone1": {
-        "name": "Temperatura da zona 1"
+        "name": "Temperatura alvo da zona 1"
       },
       "target_temp_zone2": {
-        "name": "Temperatura da zona 2"
+        "name": "Temperatura alvo da zona 2"
       },
       "target_temp_zone3": {
-        "name": "Temperatura da zona 3"
+        "name": "Temperatura alvo da zona 3"
       },
       "target_temp_zone4": {
-        "name": "Temperatura da zona 4"
+        "name": "Temperatura alvo da zona 4"
       },
       "target_temp_upper": {
-        "name": "Temperatura da zona superior"
+        "name": "Temperatura alvo da zona superior"
       },
       "target_temp_lower": {
-        "name": "Temperatura da zona inferior"
+        "name": "Temperatura alvo da zona inferior"
       },
       "target_temp": {
         "name": "Temperatura alvo"
@@ -1187,6 +1259,12 @@
       },
       "main_wash_time": {
         "name": "Intensidade da lavagem"
+      },
+      "sterilization_interval": {
+        "name": "Intervalo de esterilização"
+      },
+      "sterilization_temperature": {
+        "name": "Temperatura de esterilização"
       }
     },
     "select": {
@@ -1246,7 +1324,8 @@
           "hang_dry": "Seco para pendurar",
           "smart_dry": "Secagem inteligente",
           "wool_dry": "Secagem de lã",
-          "ready_to_wear": "Pronto para vestir"
+          "ready_to_wear": "Pronto para vestir",
+          "no_dry": "Sem secagem"
         }
       },
       "temp_level": {
@@ -1261,7 +1340,7 @@
       "dirty_level": {
         "name": "Nível de sujeira",
         "state": {
-          "little": "Luz",
+          "little": "Leve",
           "normal": "Normal",
           "very": "Pesado"
         }
@@ -1331,6 +1410,84 @@
       },
       "rinse_iterations": {
         "name": "Número de enxágues"
+      },
+      "wine_program": {
+        "name": "Programa"
+      },
+      "wine_program_zone2": {
+        "name": "Programa da zona 2"
+      },
+      "wine_program_zone3": {
+        "name": "Programa da zona 3"
+      },
+      "dry_time": {
+        "name": "Tempo de secagem",
+        "state": {
+          "10": "10 min",
+          "15": "15 min",
+          "20": "20 min",
+          "25": "25 min",
+          "30": "30 min",
+          "35": "35 min",
+          "40": "40 min",
+          "45": "45 min",
+          "50": "50 min",
+          "55": "55 min",
+          "59": "59 min",
+          "60": "60 min",
+          "70": "70 min",
+          "75": "75 min",
+          "80": "80 min",
+          "90": "90 min",
+          "95": "95 min",
+          "100": "100 min",
+          "105": "105 min",
+          "110": "110 min",
+          "120": "120 min",
+          "130": "130 min",
+          "135": "135 min",
+          "140": "140 min",
+          "150": "150 min",
+          "160": "160 min",
+          "170": "170 min",
+          "180": "180 min",
+          "190": "190 min",
+          "200": "200 min",
+          "210": "210 min",
+          "220": "220 min"
+        }
+      },
+      "stain_type": {
+        "name": "Tipo de mancha",
+        "state": {
+          "none": "Nenhuma",
+          "wine": "Vinho",
+          "grass": "Grama",
+          "soil": "Terra",
+          "blood": "Sangue",
+          "milk": "Leite",
+          "cooking_oil": "Óleo de cozinha",
+          "tea": "Chá",
+          "coffee": "Café",
+          "chocolate": "Chocolate",
+          "lip_gloss": "Gloss labial",
+          "curry": "Curry",
+          "milk_tea": "Chá com leite",
+          "chili_oil": "Óleo de pimenta",
+          "blue_ink": "Tinta azul",
+          "color_pencil": "Lápis de cor",
+          "shoe_cream": "Graxa de sapato",
+          "oil_pastel": "Pastel a óleo",
+          "blueberry": "Mirtilo",
+          "sweat": "Suor",
+          "egg": "Ovo",
+          "ketchup": "Ketchup",
+          "baby_food": "Papinha de bebê",
+          "soy_sauce": "Molho de soja",
+          "bean_paste": "Pasta de feijão",
+          "chili_sauce": "Molho de pimenta",
+          "fruit": "Fruta"
+        }
       }
     },
     "water_heater": {
@@ -1402,6 +1559,9 @@
       },
       "ref_preset_iot_special_food_core": {
         "name": "Aplicar alimentos especiais"
+      },
+      "vacation_clear": {
+        "name": "Cancelar férias"
       }
     },
     "fan": {
@@ -1418,6 +1578,21 @@
       },
       "heating_window_end": {
         "name": "Fim da janela de aquecimento"
+      }
+    },
+    "event": {
+      "laundry_cycle": {
+        "name": "Ciclo",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "program_finished": "Programa terminado",
+              "care_started": "Fase de cuidado iniciada",
+              "care_finished": "Fase de cuidado terminada",
+              "cycle_ended": "Ciclo concluído"
+            }
+          }
+        }
       }
     }
   },
@@ -1495,16 +1670,60 @@
       "message": "O aquecedor de água não aceita comandos agora: verifique os erros e o controle remoto no painel."
     },
     "hpwh_vacation_active": {
-      "message": "Indisponível enquanto o modo férias está ativo."
+      "message": "Indisponível enquanto o modo férias estiver ativado."
     },
     "setpoint_cleared_modes": {
       "message": "O aparelho estava escolhendo esta temperatura, então os modos ativos foram desligados. Defina a temperatura novamente."
+    },
+    "wine_temperature_no_program": {
+      "message": "Nenhum programa desta zona aceita {value} °C (aceitas: {allowed}). Nada foi enviado."
+    },
+    "remote_control_off": {
+      "message": "O controle remoto está desligado no aparelho: ative-o no painel do aparelho para iniciar um programa pelo Home Assistant."
+    },
+    "hvac_mode_not_supported": {
+      "message": "O modo \"{mode}\" não é suportado por este dispositivo."
+    },
+    "hpwh_write_not_supported": {
+      "message": "Este aquecedor de água não aceita esta configuração pelo Home Assistant: a série ou o esquema de comandos dele não é suportado."
+    },
+    "hpwh_vacation_dates_order": {
+      "message": "As férias precisam terminar depois do dia em que começam."
+    },
+    "hpwh_sterilization_unreadable": {
+      "message": "As configurações atuais de esterilização não podem ser lidas, então não podem ser reenviadas sem alteração: tente novamente após a próxima atualização."
+    },
+    "hpwh_eco_first": {
+      "message": "Mude o aquecedor de água para Eco primeiro."
+    },
+    "hpwh_eco_days_invalid": {
+      "message": "Com períodos diferentes por dia, escolha um ou mais dias consecutivos, de segunda a domingo."
+    },
+    "hpwh_eco_different_only": {
+      "message": "Os dias e os outros períodos se aplicam somente ao esquema different."
+    },
+    "hpwh_eco_window_invalid": {
+      "message": "O período {window} não é válido: escreva HH:MM-HH:MM, minutos 00, 15, 30 ou 45, com o fim depois do início e sem se sobrepor a outro período."
+    },
+    "hpwh_eco_too_many_windows": {
+      "message": "No máximo 3 períodos por conjunto."
     }
   },
   "issues": {
     "ref_program_select_replaced": {
       "title": "A lista de programas da geladeira foi substituída",
       "description": "A lista única de programas da sua geladeira (`select.…_ref_program`) foi removida, porque o aparelho não funciona assim: Super Cool, Super Freeze, Auto-Set e Modo férias são quatro ajustes independentes e podem ficar ativos ao mesmo tempo, e desligar um deles desligava os outros três junto.\n\nAgora são quatro interruptores. A gaveta My Zone tem o seu próprio seletor de modo, e cada preset baixado tem um botão que o envia.\n\n**Qualquer automação ou script que chamava `select.select_option` na entidade antiga precisa ser atualizado.** Ele não vai acusar erro: o Home Assistant responde a uma chamada para uma entidade que não existe mais com um aviso no log e uma chamada de serviço bem-sucedida, então a automação continua rodando e não faz nada.\n\nDispense este aviso depois de verificar."
+    },
+    "inventory_changed": {
+      "title": "Os aparelhos da sua conta hOn mudaram",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Recarregar a integração",
+            "description": "Desde o último carregamento da integração, a lista de aparelhos da sua conta hOn mudou: {added} adicionados, {removed} removidos, {updated} com firmware ou série novos.\n\nConfirme para recarregar a integração e aplicar a mudança. Até lá, os aparelhos removidos da conta deixam de ser consultados e aparecem como indisponíveis. Este aviso também desaparece sozinho se a lista voltar ao que era."
+          }
+        }
+      }
     }
   }
 }

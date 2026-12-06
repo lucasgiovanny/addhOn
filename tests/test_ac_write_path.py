@@ -27,6 +27,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -621,6 +622,75 @@ class AcClimateWritePathTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("1", settings.sent["selfCleaningStatus"])
 
 
+class AcFlagCompanionsTest(unittest.IsolatedAsyncioTestCase):
+    """The flags the app switches together (ac_command.AC_FLAG_COMPANIONS).
+
+    The app's program screen (apk2 decomp.txt @4540860-4541150), minus what Clima bar
+    did by itself live on 2026-11-27 (Rapid turned Silent off on its own).
+    """
+
+    _FLAGS = ("rapidMode", "muteStatus", "silentSleepStatus", "screenDisplayStatus")
+
+    async def _press(self, param: str, on: bool, flags=_FLAGS, start=None) -> dict:
+        start = start or {"rapidMode": "0", "muteStatus": "0", "silentSleepStatus": "0",
+                          "screenDisplayStatus": "1"}
+        settings = RecordingCommand({name: Param(start[name]) for name in flags})
+        coordinator = FakeCoordinator(_ac({"settings": settings}))
+        desc = switch.HonSettingsSwitchDescription(key=param, param=param)
+        sw = switch.HonSettingsSwitch(coordinator, "ac-1", desc, FakeClient())
+        sw.hass = FakeHass()
+        await (sw.async_turn_on() if on else sw.async_turn_off())
+        return settings.sent
+
+    async def test_rapid_on_turns_night_off(self) -> None:
+        sent = await self._press("rapidMode", True, start={
+            "rapidMode": "0", "muteStatus": "0", "silentSleepStatus": "1",
+            "screenDisplayStatus": "0"})
+        self.assertEqual(("1", "0"), (sent["rapidMode"], sent["silentSleepStatus"]))
+
+    async def test_rapid_on_leaves_silent_to_the_unit(self) -> None:
+        # Live: the unit turned Silent off by itself; the body keeps what it holds.
+        sent = await self._press("rapidMode", True, start={
+            "rapidMode": "0", "muteStatus": "1", "silentSleepStatus": "0",
+            "screenDisplayStatus": "1"})
+        self.assertEqual("1", sent["muteStatus"])
+
+    async def test_night_on_turns_rapid_and_the_display_off(self) -> None:
+        sent = await self._press("silentSleepStatus", True, start={
+            "rapidMode": "1", "muteStatus": "0", "silentSleepStatus": "0",
+            "screenDisplayStatus": "1"})
+        self.assertEqual(("1", "0", "0"), (sent["silentSleepStatus"], sent["rapidMode"],
+                                           sent["screenDisplayStatus"]))
+
+    async def test_night_off_turns_the_display_back_on(self) -> None:
+        sent = await self._press("silentSleepStatus", False, start={
+            "rapidMode": "0", "muteStatus": "0", "silentSleepStatus": "1",
+            "screenDisplayStatus": "0"})
+        self.assertEqual(("0", "1"), (sent["silentSleepStatus"], sent["screenDisplayStatus"]))
+
+    async def test_silent_on_turns_rapid_off(self) -> None:
+        sent = await self._press("muteStatus", True, start={
+            "rapidMode": "1", "muteStatus": "0", "silentSleepStatus": "0",
+            "screenDisplayStatus": "1"})
+        self.assertEqual(("1", "0"), (sent["muteStatus"], sent["rapidMode"]))
+
+    async def test_a_companion_the_device_lacks_is_not_injected(self) -> None:
+        sent = await self._press("silentSleepStatus", True,
+                                 flags=("silentSleepStatus", "rapidMode"),
+                                 start={"silentSleepStatus": "0", "rapidMode": "1"})
+        self.assertNotIn("screenDisplayStatus", sent)
+        self.assertEqual("0", sent["rapidMode"])
+
+    async def test_turning_rapid_or_silent_off_writes_nothing_else(self) -> None:
+        for param in ("rapidMode", "muteStatus"):
+            with self.subTest(param=param):
+                start = {"rapidMode": "1", "muteStatus": "1", "silentSleepStatus": "1",
+                         "screenDisplayStatus": "0"}
+                sent = await self._press(param, False, start=start)
+                others = {k: v for k, v in sent.items() if k in self._FLAGS and k != param}
+                self.assertEqual({k: start[k] for k in others}, others)
+
+
 class AcClimateProgramWritePathTest(unittest.IsolatedAsyncioTestCase):
     """Program-based AC (AD71S2SM3FA(H)): power/mode via startProgram/stopProgram.
 
@@ -743,6 +813,117 @@ class AcClimateProgramWritePathTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(0, coordinator.refreshes)
 
 
+class AcKeyBeepOnProgramsTest(unittest.IsolatedAsyncioTestCase):
+    """Issue #152: every AC start and stop carries the key beep Home Assistant set.
+
+    maybejoe (2026-12-05): with the beep off, temperature and fan changes were silent
+    but a mode change or a power off beeped. The real AC declares `echoStatus` in
+    `startProgram` and `stopProgram` too, mandatory with default 0 (dumps of mik
+    2026-08-15 and aires 2026-11-09), and those sends carried that 0.
+    """
+
+    def _climate(self, echo: str | None, *, declared: bool = True):
+        entity, settings, start, stop, coord = _program_climate()
+        appliance = coord.data["ac-1"]["appliance"]
+        appliance.appliance_type = "AC"
+        if echo is not None:
+            settings.parameters["echoStatus"] = Param(echo)
+        if declared:
+            start.parameters["echoStatus"] = Param("0")
+            stop.parameters["echoStatus"] = Param("0")
+        return entity, settings, start, stop
+
+    async def test_a_mode_change_carries_the_settings_value(self) -> None:
+        entity, settings, start, _ = self._climate("1")
+        await entity.async_set_hvac_mode(HVACMode.HEAT)
+        self.assertEqual("1", start.sent["echoStatus"])
+        self.assertEqual("iot_heat", start.sent["program"])
+        self.assertEqual(0, settings.send_calls)
+
+    async def test_a_power_off_carries_the_settings_value(self) -> None:
+        entity, _, _, stop = self._climate("1")
+        await entity.async_set_hvac_mode(HVACMode.OFF)
+        self.assertEqual({"onOffStatus": "0", "echoStatus": "1"}, stop.sent)
+
+    async def test_a_power_on_carries_the_settings_value(self) -> None:
+        entity, _, start, _ = self._climate("1")
+        await entity.async_turn_on()
+        self.assertEqual(
+            {"onOffStatus": "1", "program": "iot_simple_start", "echoStatus": "1"},
+            start.sent,
+        )
+
+    async def test_a_temperature_with_a_mode_carries_the_settings_value(self) -> None:
+        entity, _, start, _ = self._climate("1")
+        start.parameters["tempSel"] = Param("26")
+        await entity.async_set_temperature(temperature=24, hvac_mode=HVACMode.HEAT)
+        self.assertEqual("1", start.sent["echoStatus"])
+        self.assertEqual("24", start.sent["tempSel"])
+
+    async def test_the_default_goes_out_while_home_assistant_never_set_it(self) -> None:
+        entity, _, _, stop = self._climate("0")
+        await entity.async_set_hvac_mode(HVACMode.OFF)
+        self.assertEqual("0", stop.sent["echoStatus"])
+
+    async def test_a_command_without_the_key_is_sent_as_before(self) -> None:
+        entity, _, start, stop = self._climate("1", declared=False)
+        await entity.async_set_hvac_mode(HVACMode.OFF)
+        self.assertEqual({"onOffStatus": "0"}, stop.sent)
+        await entity.async_set_hvac_mode(HVACMode.COOL)
+        self.assertNotIn("echoStatus", start.sent)
+
+    def _late_write(self, entity, settings) -> None:
+        """A key beep write landing between the request and the send (review of PR #159).
+
+        Runs on the client side, right before the send coroutine, as the switch's own
+        send does when a scene sets the beep and the mode in the same moment.
+        """
+        class _Client(FakeClient):
+            def run_command_sync(self, coro) -> None:
+                settings.parameters["echoStatus"].value = "1"
+                super().run_command_sync(coro)
+
+        entity._client = _Client()
+
+    async def test_a_mode_change_sends_the_beep_written_after_it_was_asked(self) -> None:
+        entity, settings, start, _ = self._climate("0")
+        self._late_write(entity, settings)
+        await entity.async_set_hvac_mode(HVACMode.HEAT)
+        self.assertEqual("1", start.sent["echoStatus"])
+
+    async def test_a_power_off_sends_the_beep_written_after_it_was_asked(self) -> None:
+        entity, settings, _, stop = self._climate("0")
+        self._late_write(entity, settings)
+        await entity.async_set_hvac_mode(HVACMode.OFF)
+        self.assertEqual("1", stop.sent["echoStatus"])
+
+    async def test_a_temperature_start_sends_the_beep_written_after_it_was_asked(self) -> None:
+        entity, settings, start, _ = self._climate("0")
+        start.parameters["tempSel"] = Param("26")
+        self._late_write(entity, settings)
+        await entity.async_set_temperature(temperature=24, hvac_mode=HVACMode.HEAT)
+        self.assertEqual(("1", "24"), (start.sent["echoStatus"], start.sent["tempSel"]))
+
+    def test_the_mapping_is_read_when_walked_with_extra_on_top(self) -> None:
+        from custom_components.addhon import ac_command
+
+        _, settings, _, _ = self._climate("0")
+        appliance = types.SimpleNamespace(
+            commands={"settings": settings}, appliance_type="AC"
+        )
+        lazy = ac_command.unsynced_settings(appliance, extra={"tempSel": "24"})
+        settings.parameters["echoStatus"].value = "1"
+        self.assertEqual({"echoStatus": "1", "tempSel": "24"}, dict(lazy))
+        over = ac_command.unsynced_settings(appliance, extra={"echoStatus": "0"})
+        self.assertEqual({"echoStatus": "0"}, dict(over))
+
+    async def test_another_appliance_type_keeps_the_command_default(self) -> None:
+        entity, _, _, stop = self._climate("1")
+        entity.coordinator.data["ac-1"]["appliance"].appliance_type = "WC"
+        await entity.async_set_hvac_mode(HVACMode.OFF)
+        self.assertEqual({"onOffStatus": "0", "echoStatus": "0"}, stop.sent)
+
+
 class AcClimateProgramWinsOverSettingsTest(unittest.IsolatedAsyncioTestCase):
     """A model declaring BOTH surfaces must still drive power/mode via programs.
 
@@ -808,6 +989,57 @@ class AcClimateReadPathTest(unittest.IsolatedAsyncioTestCase):
     advertised capability list (HA logs 'is not a valid option' and ignores it).
     A current value that is unmapped, or mapped but not advertised, -> None.
     """
+
+    async def test_an_off_grid_target_is_shown_on_the_device_grid(self) -> None:
+        # Decision F3 of 2026-10-06: HA's dial derives the next setpoint from the
+        # STATE, so an off-grid shadow reading (23.2 on a step-1 range) turned every
+        # +/- into a request the Range setter refuses. Shown on the grid, as the
+        # water heater already does; what is sent stays exactly what is asked.
+        entity, _, _ = _climate(
+            {"tempSel": RangeParam("23", mn=16, mx=30, step=1)},
+            attributes={"settings.tempSel": "23.2"},
+        )
+        self.assertEqual(23.0, entity.target_temperature)
+
+    async def test_both_temperature_apis_read_the_same(self) -> None:
+        # Issue #144: the `native_*` names for Home Assistant 2026.11, which uses them
+        # without a deprecation warning where the class itself provides both; the old
+        # names for the releases before it.
+        entity, _, _ = _climate(
+            {"tempSel": RangeParam("23", mn=16, mx=30, step=1)},
+            attributes={"settings.tempSel": "23.2", "tempIndoor": "21.5"},
+        )
+        self.assertEqual(23.0, entity.native_target_temperature)
+        self.assertEqual(entity.native_target_temperature, entity.target_temperature)
+        self.assertEqual(21.5, entity.native_current_temperature)
+        self.assertEqual(entity.native_current_temperature, entity.current_temperature)
+        members = vars(climate.HaierClimateEntity)
+        for old, native in (
+            ("_attr_temperature_unit", "_attr_native_temperature_unit"),
+            ("current_temperature", "native_current_temperature"),
+            ("target_temperature", "native_target_temperature"),
+        ):
+            self.assertIn(old, members)
+            self.assertIn(native, members)
+
+    async def test_a_half_degree_grid_keeps_its_half_degrees(self) -> None:
+        entity, _, _ = _climate(
+            {"tempSel": RangeParam("22", mn=16, mx=30, step=0.5)},
+            attributes={"settings.tempSel": "22.7"},
+        )
+        self.assertEqual(22.5, entity.target_temperature)
+        on_grid, _, _ = _climate(
+            {"tempSel": RangeParam("22", mn=16, mx=30, step=0.5)},
+            attributes={"settings.tempSel": "22.5"},
+        )
+        self.assertEqual(22.5, on_grid.target_temperature)
+
+    async def test_without_a_device_grid_the_target_is_shown_as_published(self) -> None:
+        # The fallback range is a UI guess, not the device's grid: never snap to it.
+        entity, _, _ = _climate(
+            {"tempSel": Param("23")}, attributes={"settings.tempSel": "23.2"}
+        )
+        self.assertEqual(23.2, entity.target_temperature)
 
     async def test_hvac_mode_valid_mapped_and_advertised(self) -> None:
         entity, _, _ = _climate(
@@ -905,14 +1137,35 @@ class AcSwitchWritePathTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({"echoStatus": "0"}, cmd.sent)
 
     async def test_is_on_reads_param(self) -> None:
-        on, _, _ = self._switch({"echoStatus": Param("1")}, {"echoStatus": "1"})
-        off, _, _ = self._switch({"echoStatus": Param("0")}, {"echoStatus": "0"})
+        desc = switch.HonSettingsSwitchDescription(
+            key="mute", param="muteStatus", icon="mdi:volume-off"
+        )
+
+        def make(params, attributes):
+            coordinator = FakeCoordinator(_ac({"settings": RecordingCommand(params)}, attributes))
+            return switch.HonSettingsSwitch(coordinator, "ac-1", desc, FakeClient())
+
+        on = make({"muteStatus": Param("1")}, {"muteStatus": "1"})
+        off = make({"muteStatus": Param("0")}, {"muteStatus": "0"})
         # not mirrored into the shadow -> honest unknown (we do NOT fall back to the
         # command value, which the device never refreshes per poll and would be stale)
-        absent, _, _ = self._switch({"echoStatus": Param("0")}, {})
+        absent = make({"muteStatus": Param("0")}, {})
         self.assertIs(True, on.is_on)
         self.assertIs(False, off.is_on)
         self.assertIsNone(absent.is_on)
+
+    async def test_echo_status_reads_the_command_not_the_stale_shadow(self) -> None:
+        # Issue #152: the AC shadow keeps echoStatus at a frozen 0 after a delivered
+        # write, and the engine no longer copies it into `settings`, so the command
+        # holds what Home Assistant last wrote and is what the switch shows.
+        written, _, _ = self._switch({"echoStatus": Param("1")}, {"echoStatus": "0"})
+        default, _, _ = self._switch({"echoStatus": Param("0")}, {"echoStatus": "1"})
+        self.assertIs(True, written.is_on)
+        self.assertIs(False, default.is_on)
+
+    async def test_echo_status_without_settings_param_is_unknown(self) -> None:
+        entity, _, _ = self._switch({}, {"echoStatus": "1"})
+        self.assertIsNone(entity.is_on)
 
     async def test_send_failure_rolls_back(self) -> None:
         entity, cmd, _ = self._switch({"echoStatus": Param("0")}, failing=True)
@@ -944,15 +1197,141 @@ class AcSwitchWritePathTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("inner_sw", getattr(ctx.exception, "translation_key", None))
 
 
+class AcKeyBeepSwitchTest(unittest.IsolatedAsyncioTestCase):
+    """The AC key beep switch (`echoStatus`) is inverted (issue #152).
+
+    On the reporter's AS35XCAHRA (2026-12-01) `echoStatus` 1 silences the unit and 0
+    lets it beep, so "Key beep" on must send 0. The description is taken from the real
+    switch table, not rebuilt here, so a lost `inverted` flag fails these tests.
+    """
+
+    _DESC = next(d for d in switch._AC_SWITCHES if d.param == "echoStatus")
+
+    def _switch(self, params: dict, attributes: dict | None = None):
+        cmd = RecordingCommand(params)
+        coordinator = FakeCoordinator(_ac({"settings": cmd}, attributes))
+        entity = switch.HonSettingsSwitch(coordinator, "ac-1", self._DESC, FakeClient())
+        entity.hass = FakeHass()
+        return entity, cmd
+
+    def test_description_is_inverted_and_keeps_its_unique_id_key(self) -> None:
+        self.assertTrue(self._DESC.inverted)
+        self.assertEqual("eco", self._DESC.key)
+
+    def test_only_echo_status_is_inverted(self) -> None:
+        inverted = [d.param for d in switch._AC_SWITCHES if d.inverted]
+        self.assertEqual(["echoStatus"], inverted)
+
+    async def test_turn_on_sends_0(self) -> None:
+        entity, cmd = self._switch({"echoStatus": Param("1")})
+        await entity.async_turn_on()
+        self.assertEqual({"echoStatus": "0"}, cmd.sent)
+
+    async def test_turn_off_sends_1(self) -> None:
+        entity, cmd = self._switch({"echoStatus": Param("0")})
+        await entity.async_turn_off()
+        self.assertEqual({"echoStatus": "1"}, cmd.sent)
+
+    async def test_is_on_when_the_command_holds_0(self) -> None:
+        # The command, not the frozen shadow, is read (issue #152); after a reload it
+        # holds the schema default 0, the unit's factory beep, so the switch reads on.
+        beeping, _ = self._switch({"echoStatus": Param("0")}, {"echoStatus": "1"})
+        silent, _ = self._switch({"echoStatus": Param("1")}, {"echoStatus": "0"})
+        self.assertIs(True, beeping.is_on)
+        self.assertIs(False, silent.is_on)
+
+    async def test_unknown_stays_unknown(self) -> None:
+        entity, _ = self._switch({}, {"echoStatus": "1"})
+        self.assertIsNone(entity.is_on)
+
+    async def test_a_value_other_than_0_or_1_is_unknown(self) -> None:
+        # Read as "not 1" it would become on through the inversion (Sourcery, PR #157).
+        entity, _ = self._switch({"echoStatus": Param("2")}, {"echoStatus": "2"})
+        self.assertIsNone(entity.is_on)
+
+    async def _restarted(self, stored, params=None, attributes=None):
+        """The switch as Home Assistant adds it again, with `stored` as its restore data."""
+        entity, cmd = self._switch(params or {"echoStatus": Param("0")}, attributes)
+
+        class _Stored:
+            def as_dict(self):
+                return stored
+
+        async def _last():
+            return None if stored is None else _Stored()
+
+        with mock.patch.object(entity, "async_get_last_extra_data", _last):
+            await entity.async_added_to_hass()
+        return entity, cmd
+
+    async def test_a_written_value_is_kept_for_the_next_start(self) -> None:
+        entity, _ = self._switch({"echoStatus": Param("0")})
+        self.assertIsNone(entity.extra_restore_state_data)
+        await entity.async_turn_off()
+        self.assertEqual({"written": "1"}, entity.extra_restore_state_data.as_dict())
+
+    async def test_a_failed_send_keeps_nothing(self) -> None:
+        cmd = FailingCommand({"echoStatus": Param("0")})
+        entity = switch.HonSettingsSwitch(
+            FakeCoordinator(_ac({"settings": cmd})), "ac-1", self._DESC, FakeClient()
+        )
+        entity.hass = FakeHass()
+        with self.assertRaises(HomeAssistantError):
+            await entity.async_turn_off()
+        self.assertIsNone(entity.extra_restore_state_data)
+
+    async def test_the_restored_value_goes_back_into_the_command(self) -> None:
+        # Sourcery, PR #157: after a restart the command held the schema default 0, so
+        # the switch read on and the next settings send turned the beep back on.
+        entity, cmd = await self._restarted({"written": "1"}, attributes={"echoStatus": "0"})
+        self.assertEqual("1", cmd.parameters["echoStatus"].value)
+        self.assertIs(False, entity.is_on)
+        self.assertEqual({"written": "1"}, entity.extra_restore_state_data.as_dict())
+
+    async def test_nothing_stored_leaves_the_default(self) -> None:
+        entity, cmd = await self._restarted(None)
+        self.assertEqual("0", cmd.parameters["echoStatus"].value)
+        self.assertIsNone(entity.extra_restore_state_data)
+
+    async def test_a_malformed_stored_value_is_ignored(self) -> None:
+        entity, cmd = await self._restarted({"written": "2"})
+        self.assertEqual("0", cmd.parameters["echoStatus"].value)
+        self.assertIsNone(entity.extra_restore_state_data)
+
+    async def test_a_synced_switch_restores_nothing(self) -> None:
+        desc = switch.HonSettingsSwitchDescription(key="mute", param="muteStatus")
+        cmd = RecordingCommand({"muteStatus": Param("0")})
+        entity = switch.HonSettingsSwitch(
+            FakeCoordinator(_ac({"settings": cmd}, {"muteStatus": "0"})), "ac-1", desc, FakeClient()
+        )
+        entity.hass = FakeHass()
+
+        async def _last():
+            raise AssertionError("a synced switch must not read restore data")
+
+        with mock.patch.object(entity, "async_get_last_extra_data", _last):
+            await entity.async_added_to_hass()
+        await entity.async_turn_on()
+        self.assertIsNone(entity.extra_restore_state_data)
+
+    async def test_a_plain_switch_reads_a_value_other_than_0_or_1_as_unknown(self) -> None:
+        desc = switch.HonSettingsSwitchDescription(key="mute", param="muteStatus")
+        coordinator = FakeCoordinator(
+            _ac({"settings": RecordingCommand({"muteStatus": Param("0")})}, {"muteStatus": "2"})
+        )
+        entity = switch.HonSettingsSwitch(coordinator, "ac-1", desc, FakeClient())
+        self.assertIsNone(entity.is_on)
+
+
 class SettingsSwitchChannelTest(unittest.IsolatedAsyncioTestCase):
     """Which appliances still put the WHOLE `settings` group on the wire.
 
     `HonSettingsSwitch` grew a second write channel for the cooker hood (#83),
     whose `settings` group also carries clock fields the device never mirrors back
-    -- a full-group send reset the hood's clock on every toggle. The air
-    conditioner and the wine cooler must be untouched by that change: their toggles
-    have always transmitted every parameter of the group, and the air conditioner
-    NEEDS to, because `ac_command.sanitize_wind_direction` repairs sibling
+    -- a full-group send reset the hood's clock on every toggle. The wine cooler's
+    light moved to it too, as the app sends it. The air conditioner must be
+    untouched by that change: its toggles have always transmitted every parameter
+    of the group, and it NEEDS to, because `ac_command.sanitize_wind_direction` repairs sibling
     parameters on the way out and a sparse payload would drop the repair on the
     floor -- the cloud then rejects the whole command (the reason that sanitizer
     exists at all).
@@ -1051,42 +1430,23 @@ class SettingsSwitchChannelTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("windDirectionVertical", command.sent)
         self.assertNotEqual("0", command.sent["windDirectionVertical"])
 
-    async def test_a_wine_cooler_light_still_sends_the_whole_settings_group(
-        self,
-    ) -> None:
-        # Ground-truthed on the HWS77GDAU1 of discussion #62, the appliance whose
-        # own regression is the reason the hood's channel was changed rather than
-        # everyone's.
-        switches, command = await self._switches(
-            "WC",
-            "wc-1",
-            {
-                "lightStatus": Param("0"),
-                "tempSel": Param("12"),
-                "tempSelZ2": Param("16"),
-            },
-        )
-        light = next(s for s in switches if s._attr_unique_id == "wc-1_light")
-        await light.async_turn_on()
-        self.assertEqual(
-            {"lightStatus": "1", "tempSel": "12", "tempSelZ2": "16"}, command.sent
-        )
-
-    def test_only_the_hood_asks_for_the_sparse_channel(self) -> None:
+    def test_only_the_air_conditioner_keeps_the_full_group_channel(self) -> None:
         # The table-level statement of the same fact, so a new appliance family
         # added to `_SETTINGS_SWITCHES` has to declare its channel here rather than
-        # inherit one by accident.
+        # inherit one by accident. The wine cooler left the full group for the
+        # sparse channel: its light carries `lightStatus` alone, as the app's body
+        # does (test_wine_cellar.WineCellarLightTest pins the wire body).
         tables = switch._SETTINGS_SWITCHES
         self.assertEqual({"AC", "WC", "HO", "HW"}, set(tables))
-        # HW joins the full-group senders: the heat pump water heater's toggles are
-        # gated at send time by settings_write_blocked, not by a narrower channel.
-        for app_type in ("AC", "WC", "HW"):
+        # HW joins the full-group senders: its toggles are gated at send time by settings_write_blocked.
+        for app_type in ("AC", "HW"):
             self.assertTrue(tables[app_type], app_type)  # not vacuous
             for desc in tables[app_type]:
                 self.assertIsNone(desc.sparse_command, f"{app_type}.{desc.key}")
-        self.assertTrue(tables["HO"])
-        for desc in tables["HO"]:
-            self.assertEqual("settings", desc.sparse_command, desc.key)
+        for app_type in ("WC", "HO"):
+            self.assertTrue(tables[app_type], app_type)
+            for desc in tables[app_type]:
+                self.assertEqual("settings", desc.sparse_command, f"{app_type}.{desc.key}")
 
 
 class WithSelfCleanOffTest(unittest.TestCase):
@@ -1261,6 +1621,350 @@ class AcCommandUnitTest(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual("16", param.value)
         self.assertEqual(["16", "17"], param.values)
+
+
+
+class _WriteLog(list):
+    """Every send of every command, in order: (command name, body at send time)."""
+
+
+class LoggedCommand(RecordingCommand):
+    """RecordingCommand that also appends (name, body) to a log shared by commands,
+    so the ORDER of sends across `settings`, startProgram and stopProgram is checked."""
+
+    def __init__(self, name: str, log: _WriteLog, parameters=None) -> None:
+        super().__init__(parameters)
+        self._name = name
+        self._log = log
+
+    async def send(self) -> None:
+        await super().send()
+        self._log.append((self._name, dict(self.sent)))
+
+
+class TrackedParam(Param):
+    """Param recording every assignment in a shared list, to prove WHICH keys a
+    call wrote (the fake command keeps values between sends, so a body alone
+    cannot tell a key written again from a key left as it was)."""
+
+    def __init__(self, name: str, writes: list, value=None, values=None) -> None:
+        self._name = name
+        self._writes = writes
+        super().__init__(value, values)
+
+    @property
+    def value(self):
+        return self._value
+
+    @value.setter
+    def value(self, v) -> None:
+        self._value = v
+        if hasattr(self, "_writes"):
+            self._writes.append((self._name, v))
+
+
+def _shadow(coordinator, on: bool, mach_mode: str = "1") -> None:
+    """Set the unit's shadow as the engine mirrors it after an accepted command."""
+    coordinator.data["ac-1"]["attributes"].update(
+        {"settings.onOffStatus": "1" if on else "0", "settings.machMode": mach_mode}
+    )
+
+
+def _settings_climate_logged(*, on: bool, mach_mode: str = "1", modes=None, extra=None):
+    """Settings-based AC (no startProgram) whose sends land in one ordered log."""
+    log = _WriteLog()
+    writes: list = []
+    values = modes or ["0", "1", "2", "4", "6"]
+    params = {
+        "onOffStatus": TrackedParam("onOffStatus", writes, "1" if on else "0"),
+        "machMode": TrackedParam("machMode", writes, mach_mode, values=values),
+        "tempSel": TrackedParam("tempSel", writes, "22"),
+    }
+    params.update(extra or {})
+    settings = LoggedCommand("settings", log, params)
+    coordinator = FakeCoordinator(_ac({"settings": settings}, {}))
+    _shadow(coordinator, on, mach_mode)
+    entity = climate.HaierClimateEntity(coordinator, "ac-1", FakeClient())
+    entity.hass = FakeHass()
+    writes.clear()
+    return entity, settings, coordinator, log, writes
+
+
+def _program_climate_logged(*, on: bool, mach_mode: str = "1", program_enum=None):
+    """Program-based AC whose startProgram declares tempSel (as the real category
+    does, mandatory, live 2026-08-15 dump), with every send in one ordered log."""
+    log = _WriteLog()
+    writes: list = []
+    enum = list(_PROGRAM_ENUM if program_enum is None else program_enum)
+    settings = LoggedCommand(
+        "settings",
+        log,
+        {
+            "tempSel": TrackedParam("tempSel", writes, "22"),
+            "machMode": Param(mach_mode, values=["0", "1", "2", "4", "6"]),
+            "windSpeed": Param("5", values=["5", "3", "2", "1"]),
+        },
+    )
+    start = LoggedCommand(
+        "startProgram",
+        log,
+        {
+            "onOffStatus": Param("1"),
+            "program": Param(enum[0], values=enum),
+            "tempSel": Param("25"),
+        },
+    )
+    stop = LoggedCommand("stopProgram", log, {"onOffStatus": Param("0")})
+    coordinator = FakeCoordinator(
+        _ac({"settings": settings, "startProgram": start, "stopProgram": stop}, {})
+    )
+    _shadow(coordinator, on, mach_mode)
+    entity = climate.HaierClimateEntity(coordinator, "ac-1", FakeClient())
+    entity.hass = FakeHass()
+    writes.clear()
+    return entity, start, coordinator, log, writes
+
+
+class AcClimateSetTemperatureHvacModeTest(unittest.IsolatedAsyncioTestCase):
+    """`climate.set_temperature` with an `hvac_mode` (owner's decisions of 2026-12-01).
+
+    Home Assistant hands the mode to async_set_temperature as a keyword; it used to
+    be dropped, so {temperature: 24, hvac_mode: cool} left an off unit off. Golden
+    codes: cool=1, heat=4; programs iot_cool, iot_heat.
+    """
+
+    # --- decision 1: the mode is checked against the entity's hvac_modes --------
+
+    async def test_a_mode_the_entity_does_not_offer_raises_and_sends_nothing(self) -> None:
+        entity, _, coord, log, _ = _settings_climate_logged(on=False, modes=["1", "4"])
+        with self.assertRaises(HomeAssistantError) as ctx:
+            await entity.async_set_temperature(temperature=24, hvac_mode=HVACMode.DRY)
+        self.assertEqual(
+            "hvac_mode_not_supported", getattr(ctx.exception, "translation_key", None)
+        )
+        self.assertEqual({"mode": "dry"}, ctx.exception.translation_placeholders)
+        self.assertEqual([], log)
+        self.assertEqual(0, coord.refreshes)
+
+    async def test_a_mode_the_program_model_does_not_offer_raises(self) -> None:
+        entity, _, _, log, _ = _program_climate_logged(on=False)
+        entity._attr_hvac_modes = [HVACMode.OFF, HVACMode.COOL]
+        with self.assertRaises(HomeAssistantError) as ctx:
+            await entity.async_set_temperature(temperature=24, hvac_mode=HVACMode.HEAT)
+        self.assertEqual(
+            "hvac_mode_not_supported", getattr(ctx.exception, "translation_key", None)
+        )
+        self.assertEqual([], log)
+
+    # --- decision 2: the mode already running -> tempSel alone -----------------
+
+    async def test_settings_same_mode_on_sends_the_temperature_only(self) -> None:
+        entity, _, coord, log, writes = _settings_climate_logged(on=True, mach_mode="1")
+        await entity.async_set_temperature(temperature=24, hvac_mode=HVACMode.COOL)
+        self.assertEqual([("tempSel", "24")], writes)
+        self.assertEqual(["settings"], [name for name, _ in log])
+        self.assertEqual(1, coord.refreshes)
+
+    async def test_program_same_mode_on_sends_the_temperature_only(self) -> None:
+        entity, start, _, log, writes = _program_climate_logged(on=True, mach_mode="4")
+        await entity.async_set_temperature(temperature=24, hvac_mode=HVACMode.HEAT)
+        self.assertEqual([("tempSel", "24")], writes)
+        self.assertEqual(["settings"], [name for name, _ in log])
+        self.assertEqual(0, start.send_calls)
+
+    # --- decision 3: another mode, or an off unit -> ONE send ------------------
+
+    async def test_settings_off_unit_starts_mode_and_setpoint_in_one_body(self) -> None:
+        entity, _, coord, log, writes = _settings_climate_logged(on=False, mach_mode="0")
+        await entity.async_set_temperature(temperature=24, hvac_mode=HVACMode.COOL)
+        self.assertEqual(
+            [("settings", {"onOffStatus": "1", "machMode": "1", "tempSel": "24"})], log
+        )
+        # machMode written before tempSel, so a rule the mode fires cannot move it.
+        self.assertEqual(
+            [("onOffStatus", "1"), ("machMode", "1"), ("tempSel", "24")], writes
+        )
+        self.assertEqual(1, coord.refreshes)
+
+    async def test_settings_other_mode_while_on_is_one_body(self) -> None:
+        entity, _, _, log, _ = _settings_climate_logged(on=True, mach_mode="1")
+        await entity.async_set_temperature(temperature=26, hvac_mode=HVACMode.HEAT)
+        self.assertEqual(
+            [("settings", {"onOffStatus": "1", "machMode": "4", "tempSel": "26"})], log
+        )
+
+    async def test_settings_one_body_turns_self_clean_off(self) -> None:
+        # As async_set_hvac_mode on this model: an exposed self-clean flag goes to 0.
+        entity, _, _, log, _ = _settings_climate_logged(
+            on=False, extra={"selfCleaningStatus": Param("1")}
+        )
+        await entity.async_set_temperature(temperature=24, hvac_mode=HVACMode.HEAT)
+        self.assertEqual(1, len(log))
+        self.assertEqual("0", log[0][1]["selfCleaningStatus"])
+        self.assertEqual(("1", "4", "24"), tuple(log[0][1][k] for k in (
+            "onOffStatus", "machMode", "tempSel")))
+
+    async def test_settings_unmapped_mode_is_refused_not_turned_into_cool(self) -> None:
+        # Decision 7: async_set_hvac_mode on this model maps an unknown mode to COOL;
+        # the new path refuses it instead and sends nothing.
+        entity, _, coord, log, _ = _settings_climate_logged(on=False)
+        reverse = {k: v for k, v in climate.AC_MODE_MAP_REVERSE.items() if k != "heat"}
+        original = climate.AC_MODE_MAP_REVERSE
+        climate.AC_MODE_MAP_REVERSE = reverse
+        try:
+            with self.assertRaises(HomeAssistantError) as ctx:
+                await entity.async_set_temperature(temperature=24, hvac_mode=HVACMode.HEAT)
+        finally:
+            climate.AC_MODE_MAP_REVERSE = original
+        self.assertEqual(
+            "hvac_mode_not_supported", getattr(ctx.exception, "translation_key", None)
+        )
+        self.assertEqual([], log)
+        self.assertEqual(0, coord.refreshes)
+
+    async def test_program_off_unit_is_one_startprogram_with_the_setpoint(self) -> None:
+        entity, start, coord, log, writes = _program_climate_logged(on=False)
+        await entity.async_set_temperature(temperature=24, hvac_mode=HVACMode.COOL)
+        self.assertEqual(
+            [("startProgram", {"onOffStatus": "1", "program": "iot_cool", "tempSel": "24"})],
+            log,
+        )
+        self.assertEqual([], writes)  # nothing on `settings`
+        # The setpoint rides on this start only: the programme's own value is back.
+        self.assertEqual("25", start.parameters["tempSel"].value)
+        self.assertEqual(1, coord.refreshes)
+
+    async def test_program_other_mode_while_on_is_one_startprogram(self) -> None:
+        entity, _, _, log, _ = _program_climate_logged(on=True, mach_mode="1")
+        await entity.async_set_temperature(temperature=27, hvac_mode=HVACMode.HEAT)
+        self.assertEqual(
+            [("startProgram", {"onOffStatus": "1", "program": "iot_heat", "tempSel": "27"})],
+            log,
+        )
+
+    async def test_program_half_degree_rides_unchanged(self) -> None:
+        entity, _, _, log, _ = _program_climate_logged(on=False)
+        await entity.async_set_temperature(temperature=23.5, hvac_mode=HVACMode.COOL)
+        self.assertEqual(["startProgram"], [name for name, _ in log])
+        self.assertEqual("23.5", log[0][1]["tempSel"])
+
+    async def test_program_mode_missing_from_the_enum_raises_without_send(self) -> None:
+        enum = ["iot_auto", "iot_cool", "iot_heat", "iot_fan", "iot_simple_start"]
+        entity, _, coord, log, _ = _program_climate_logged(on=False, program_enum=enum)
+        with self.assertRaises(HomeAssistantError) as ctx:
+            await entity.async_set_temperature(temperature=24, hvac_mode=HVACMode.DRY)
+        self.assertEqual(
+            "program_not_supported", getattr(ctx.exception, "translation_key", None)
+        )
+        self.assertEqual([], log)
+        self.assertEqual(0, coord.refreshes)
+
+    # --- decision 4: off -> tempSel first, then power off ----------------------
+
+    async def test_settings_off_sends_the_setpoint_then_powers_off(self) -> None:
+        entity, _, coord, log, _ = _settings_climate_logged(on=True, mach_mode="1")
+        await entity.async_set_temperature(temperature=24, hvac_mode=HVACMode.OFF)
+        self.assertEqual(
+            [
+                ("settings", {"onOffStatus": "1", "machMode": "1", "tempSel": "24"}),
+                ("settings", {"onOffStatus": "0", "machMode": "1", "tempSel": "24"}),
+            ],
+            log,
+        )
+        self.assertEqual(1, coord.refreshes)
+
+    async def test_program_off_sends_the_setpoint_then_stopprogram(self) -> None:
+        entity, start, _, log, _ = _program_climate_logged(on=True, mach_mode="1")
+        await entity.async_set_temperature(temperature=24, hvac_mode=HVACMode.OFF)
+        self.assertEqual(["settings", "stopProgram"], [name for name, _ in log])
+        self.assertEqual("24", log[0][1]["tempSel"])
+        self.assertEqual({"onOffStatus": "0"}, log[1][1])
+        self.assertEqual(0, start.send_calls)
+
+    # --- owner's decision of 2026-12-01: off at a unit already off -> tempSel --
+
+    async def test_settings_off_at_an_off_unit_sends_the_setpoint_only(self) -> None:
+        entity, _, coord, log, writes = _settings_climate_logged(on=False)
+        await entity.async_set_temperature(temperature=24, hvac_mode=HVACMode.OFF)
+        self.assertEqual([("tempSel", "24")], writes)
+        self.assertEqual(
+            [("settings", {"onOffStatus": "0", "machMode": "1", "tempSel": "24"})], log
+        )
+        self.assertEqual(1, coord.refreshes)
+
+    async def test_program_off_at_an_off_unit_sends_no_stopprogram(self) -> None:
+        entity, start, _, log, _ = _program_climate_logged(on=False)
+        await entity.async_set_temperature(temperature=24, hvac_mode=HVACMode.OFF)
+        self.assertEqual(["settings"], [name for name, _ in log])
+        self.assertEqual("24", log[0][1]["tempSel"])
+        self.assertEqual(0, start.send_calls)
+
+    # --- owner's decision of 2026-12-01: fan_only drops the temperature --------
+
+    async def test_program_fan_only_starts_iot_fan_without_the_setpoint(self) -> None:
+        entity, start, coord, log, writes = _program_climate_logged(on=False)
+        await entity.async_set_temperature(temperature=24, hvac_mode=HVACMode.FAN_ONLY)
+        # Exactly async_set_hvac_mode's start: the programme's own tempSel, untouched.
+        self.assertEqual(
+            [("startProgram", {"onOffStatus": "1", "program": "iot_fan", "tempSel": "25"})],
+            log,
+        )
+        self.assertEqual([], writes)
+        self.assertEqual(1, coord.refreshes)
+
+    async def test_settings_fan_only_sends_the_mode_without_the_setpoint(self) -> None:
+        entity, _, _, log, writes = _settings_climate_logged(on=True, mach_mode="1")
+        await entity.async_set_temperature(temperature=24, hvac_mode=HVACMode.FAN_ONLY)
+        self.assertEqual([("onOffStatus", "1"), ("machMode", "6")], writes)
+        self.assertEqual("22", log[0][1]["tempSel"])
+        self.assertEqual(1, len(log))
+
+    async def test_fan_only_already_running_sends_nothing(self) -> None:
+        for builder in (_settings_climate_logged, _program_climate_logged):
+            with self.subTest(builder=builder.__name__):
+                entity, _, coord, log, _ = builder(on=True, mach_mode="6")
+                await entity.async_set_temperature(
+                    temperature=24, hvac_mode=HVACMode.FAN_ONLY
+                )
+                self.assertEqual([], log)
+                self.assertEqual(0, coord.refreshes)
+
+    # --- decision 5: no mode at an off unit -> tempSel alone, stays off --------
+
+    async def test_settings_temperature_alone_at_off_does_not_power_on(self) -> None:
+        entity, _, _, log, writes = _settings_climate_logged(on=False)
+        await entity.async_set_temperature(temperature=24)
+        self.assertEqual([("tempSel", "24")], writes)
+        self.assertEqual("0", log[0][1]["onOffStatus"])
+
+    async def test_program_temperature_alone_at_off_does_not_power_on(self) -> None:
+        entity, start, _, log, _ = _program_climate_logged(on=False)
+        await entity.async_set_temperature(temperature=24)
+        self.assertEqual(["settings"], [name for name, _ in log])
+        self.assertEqual(0, start.send_calls)
+
+    # --- decision 6: HomeKit, set_hvac_mode then set_temperature, same mode ----
+
+    async def test_homekit_program_sequence_starts_the_mode_once(self) -> None:
+        entity, start, coord, log, _ = _program_climate_logged(on=False, mach_mode="0")
+        await entity.async_set_hvac_mode(HVACMode.COOL)
+        # The engine mirrors the accepted startProgram into the shadow
+        # (HonCommand.send_parameters -> sync_payload_to_params, shielded).
+        _shadow(coord, True, "1")
+        await entity.async_set_temperature(temperature=24, hvac_mode=HVACMode.COOL)
+        self.assertEqual(["startProgram", "settings"], [name for name, _ in log])
+        self.assertEqual(1, start.send_calls)
+        self.assertEqual("24", log[1][1]["tempSel"])
+
+    async def test_homekit_settings_sequence_writes_the_mode_once(self) -> None:
+        entity, _, coord, log, writes = _settings_climate_logged(on=False, mach_mode="0")
+        await entity.async_set_hvac_mode(HVACMode.COOL)
+        _shadow(coord, True, "1")
+        await entity.async_set_temperature(temperature=24, hvac_mode=HVACMode.COOL)
+        self.assertEqual(
+            [("onOffStatus", "1"), ("machMode", "1"), ("tempSel", "24")], writes
+        )
+        self.assertEqual(2, len(log))
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Mapping
 from contextlib import suppress
 from copy import copy, deepcopy
 from typing import Any, Optional
@@ -43,7 +44,7 @@ from .command_hydration import (
 from .commands import HonCommand
 from .exceptions import NoAuthenticationException
 from .parameter.fixed import HonParameterFixed
-from .parameter.program import HonParameterProgram
+from .parameter.program import HonParameterProgram, favourite_label
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -55,6 +56,42 @@ _LOGGER = logging.getLogger(__name__)
 # standing idle. "0" as the app writes it, not the schema default, which may itself be
 # a delay (PR #118 review).
 _RECOVERED_AS = {"delayTime": "0"}
+# Parameters the history recovery leaves as they are, per appliance type. A tumble
+# dryer's start carries in `dryTimeMM` the duration the app computes for the body
+# (apk2 decomp.txt:1362586-1362668; `HonCommand._add_dryer_duration` here), not the
+# timer the user chose. Written back by name, that duration landed on the timer of the
+# Haier HQD dryers (an enum: 75 plus the hygiene's 60 minutes is 135 on IOT_DRY_DUVET,
+# and the next start sent 195) and on the catalog's ancillary range of the Candy/Hoover
+# CHG ones (sent as 150 in place of 70). Issue #133.
+_NOT_RECOVERED = {"TD": frozenset({"dryTimeMM"})}
+
+
+def start_identity(history: Any) -> Optional[str]:
+    """Identity of the newest `startProgram` in a `/history` list, or None.
+
+    The newest is the first, as for the recovery (`_get_last_command_index`). The
+    identity is the command's `transactionId` and `timestamp`, which the body carries
+    unchanged into `/history` and into the context's `commandHistory` slot: equality,
+    not ordering, so a phone clock that runs fast or slow cannot misorder two starts.
+    """
+    if not isinstance(history, list):
+        return None
+    for entry in history:
+        command = entry.get("command") if isinstance(entry, dict) else None
+        if isinstance(command, dict) and command.get("commandName") == "startProgram":
+            return command_identity(command)
+    return None
+
+
+def command_identity(command: Any) -> Optional[str]:
+    """`transactionId|timestamp` of one command body, or None without either."""
+    if not isinstance(command, dict):
+        return None
+    transaction = command.get("transactionId")
+    timestamp = command.get("timestamp")
+    if transaction is None and timestamp is None:
+        return None
+    return f"{transaction or ''}|{timestamp or ''}"
 
 
 def _normalized_pr_code(value: Any) -> str:
@@ -531,9 +568,9 @@ class HonCommandLoader:
             elif not isinstance(data, dict):
                 self._command_payload[name] = "additional_data"
             else:
-                # A dict that is neither a command nor a set of categories. Dropped
-                # silently until now, which made it impossible to tell "the appliance
-                # offers nothing else" from "we failed to parse what it offers".
+                # A dict that is neither a command nor a set of categories: dropped in
+                # silence until now, so a dump could not tell "nothing else offered"
+                # from "offered and not parsed".
                 self._command_payload[name] = "unparsed"
         self._commands = {c.name: c for c in commands}
 
@@ -667,12 +704,35 @@ class HonCommandLoader:
             return None
         return key
 
+    def _favourite_of(self, command: HonCommand, base: str, label: Any) -> Optional[str]:
+        """The favourite of programme `base` the start's title names, or None.
+
+        Issue #130, decision 7: a favourite's start records its base programme as
+        `programName` and the favourite's name as `prStr`, from the app and from Home
+        Assistant alike (paps42's 5 favourite rows out of 5). A favourite of another
+        programme with the same name is not it.
+        """
+        wanted = favourite_label(label)
+        if not wanted:
+            return None
+        return next(
+            (
+                key
+                for key, category in command.categories.items()
+                if category.is_favourite
+                and favourite_label(category.favourite_name) == wanted
+                and self._clean_name(category.category) == base
+            ),
+            None,
+        )
+
     def _set_last_category(
         self,
         command: HonCommand,
         name: str,
         parameters: dict[str, Any],
         program_name: Any = None,
+        label: Any = None,
     ) -> Optional[HonCommand]:
         """Point `name` at the category the last accepted command used.
 
@@ -698,6 +758,9 @@ class HonCommandLoader:
         of whichever mode the catalog listed first (issue #115).
 
         How the category was chosen is recorded in `_history_recovery`, for the dump.
+        A start whose title (`label`, the row's `prStr`) is the name of a favourite of
+        the programme chosen recovers that favourite instead, recorded as `favourite`
+        (issue #130, decision 7).
         """
         if not command.categories:
             return command
@@ -725,35 +788,167 @@ class HonCommandLoader:
         else:
             self._history_recovery[name] = "default"
             return command
+        if (favourite := self._favourite_of(command, category, label)) is not None:
+            category, how = favourite, "favourite"
         # Same guard as the category setter: an unknown category leaves the default in
         # place instead of raising on a stale/renamed program in the history.
         self._history_recovery[name] = how if category in command.categories else "default"
         if category in command.categories:
-            selected = command.categories[category]
-            # This swap bypasses the `category` setter (see the docstring), so the
-            # "deliberately selected" mark has to be applied here too -- otherwise a
-            # recovered program would be indistinguishable from the schema default.
-            selected.mark_selected_explicitly()
-            self._commands[name] = selected
+            self._point_at(name, command, category)
         return self._commands[name]
+
+    def _point_at(self, name: str, command: HonCommand, category: str) -> HonCommand:
+        """Make `category` the active one of `commands[name]`, marked as recovered.
+
+        The swap of `_set_last_category` (see its docstring on why the loader's own
+        dict is written), shared with the panel start (`recover_panel_start`).
+        """
+        selected = command.categories[category]
+        # This swap bypasses the `category` setter (see `_set_last_category`), so the
+        # "deliberately selected" mark has to be applied here too -- otherwise a
+        # recovered program would be indistinguishable from the schema default.
+        selected.mark_selected_explicitly()
+        # Only the category recovered last carries the history's mark: a runtime
+        # recovery (a cycle started elsewhere) moves it off the previous one.
+        for other in command.categories.values():
+            if other is not selected:
+                other.mark_recovered(False)
+        selected.mark_recovered()
+        self._commands[name] = selected
+        return selected
 
     def _recover_last_command_states(self) -> None:
         for name, command in self.commands.items():
-            if (last_index := self._get_last_command_index(name)) is None:
+            self._recover_command_state(name, command)
+
+    def _recover_command_state(
+        self, name: str, command: HonCommand, rebuild: bool = False
+    ) -> None:
+        """Point `command` at the category `/history` last started, with its values.
+
+        `rebuild` first puts that category back to its schema (`rebuild_from_schema`):
+        for a start followed at runtime, whose category may still hold an earlier
+        cycle's values, so a key the row leaves out shows its default as after a load
+        (PR #127 review). A catalog load builds fresh categories and needs none.
+        The keys `_NOT_RECOVERED` names for the appliance's type keep the value they hold:
+        after a rebuild, the schema's, since the row only carries what was computed from
+        them (a dryer's `dryTimeMM` is the duration, not the timer).
+        """
+        if (last_index := self._get_last_command_index(name)) is None:
+            return
+        last_command = self._command_history[last_index].get("command", {})
+        raw_parameters = last_command.get("parameters", {})
+        parameters = dict(raw_parameters) if isinstance(raw_parameters, dict) else {}
+        details = last_command.get("attributes")
+        target = self._set_last_category(
+            command,
+            name,
+            parameters,
+            last_command.get("programName"),
+            details.get("prStr") if isinstance(details, dict) else None,
+        )
+        if target is None:
+            return
+        if rebuild and callable(rebuilder := getattr(target, "rebuild_from_schema", None)):
+            rebuilder()
+        self._write_recovered(target, parameters)
+
+    def _write_recovered(self, target: HonCommand, parameters: Mapping[str, Any]) -> None:
+        """Write the recorded `parameters` on `target`'s settings, as a recovery does.
+
+        The keys `_NOT_RECOVERED` names for the appliance's type and the ones the record
+        leaves out keep what they hold; `_RECOVERED_AS` replaces a recorded value; a
+        value the setting refuses is skipped (see the module docstring on casing).
+        """
+        kept = _NOT_RECOVERED.get(getattr(self._appliance, "appliance_type", ""), ())
+        for key, data in target.settings.items():
+            if key in kept or parameters.get(key) is None:
                 continue
-            last_command = self._command_history[last_index].get("command", {})
-            raw_parameters = last_command.get("parameters", {})
-            parameters = dict(raw_parameters) if isinstance(raw_parameters, dict) else {}
-            target = self._set_last_category(
-                command, name, parameters, last_command.get("programName")
-            )
-            if target is None:
-                continue
-            for key, data in target.settings.items():
-                if parameters.get(key) is None:
-                    continue
-                with suppress(ValueError):
-                    data.value = _RECOVERED_AS.get(key, parameters.get(key))
+            with suppress(ValueError):
+                data.value = _RECOVERED_AS.get(key, parameters.get(key))
+
+    def recover_start(
+        self, commands: dict[str, HonCommand], history: list[dict[str, Any]]
+    ) -> Optional[str]:
+        """Point `commands["startProgram"]` at the last start `history` lists.
+
+        For a cycle started elsewhere while Home Assistant runs (issue #112): the same
+        recovery as a catalog load, on the appliance's own dict, for the start alone --
+        the other commands' last values have nothing to do with a new cycle (decision
+        of 2026-10-06). Returns how the category was chosen, as `history_recovery`
+        records it, or None when there is no start to recover.
+        """
+        self._commands = commands
+        self._command_history = history
+        self._history_recovery = {}
+        if (command := commands.get("startProgram")) is None:
+            return None
+        self._recover_command_state("startProgram", command, rebuild=True)
+        how = self._history_recovery.get("startProgram")
+        if how in (None, "none", "default"):
+            # The newer start matches no category: the one recovered before is no
+            # longer what runs, so it loses the mark that lets it past the shadow's
+            # prPosition (PR #127 review).
+            for category in command.categories.values():
+                if callable(unmark := getattr(category, "mark_recovered", None)):
+                    unmark(False)
+        return how
+
+    def recover_panel_start(
+        self,
+        commands: dict[str, HonCommand],
+        programme_name: Any,
+        code: int,
+        options: Mapping[str, Any],
+    ) -> Optional[str]:
+        """Point `commands["startProgram"]` at the programme a panel start runs.
+
+        Issue #138: a cycle started on the panel never reaches `/history`, so the
+        category recovered last -- the last start from the app or Home Assistant --
+        stayed active through it: the option selects offered that programme's lists
+        and, at the end, the programme select fell back to it. The app's washer
+        dashboard rebuilds its card from the shadow's prCode instead and lays the
+        activity over it (`apk2/analysis/issue138-beta3/15-app-programma-e-liste-dopo-
+        avvio-pannello.md` section 1, apk2 decomp.txt @2591529-2592418). Decision of
+        2026-11-02: the same here, on the appliance's own dict, for the start alone.
+
+        The category is, in order: the programme the activity names (`programme_name`,
+        the bare `HQD_COTTONS` an activity spells, cut to the category key as
+        `HonParameterProgram._category_key` cuts it, then read as `_named_programme`
+        reads a row's -- `_clean_name` lowers a dotted name only; a favourite does not
+        count), provided
+        its own prCode is `code` -- a name on another code is as unusable as it is for
+        the running name (issue #130, decision 4); else the base programme of `code`,
+        the first of the `dashboard` family on it (`HonParameterProgram.ids`,
+        @2591880-2591914); else nothing, and None is returned. The category chosen is
+        put back to its schema and the activity's `options` -- the start's values as
+        `HonAppliance._start_options` filters them -- go on it, with the exclusions of
+        a history recovery (`_write_recovered`). Returns `"panel"`, what
+        `history_recovery` then records for the start.
+        """
+        self._commands = commands
+        self._history_recovery = {}
+        if (command := commands.get("startProgram")) is None:
+            return None
+        if programme_name:
+            programme_name = str(programme_name).strip().rsplit(".", 1)[-1].lower()
+        category = self._named_programme(command, programme_name)
+        if category is not None and self._programme_codes(command).get(category) != str(code):
+            category = None
+        if category is None:
+            program = command.parameters.get("program")
+            ids = getattr(program, "ids", None)
+            base = ids.get(code) if isinstance(ids, dict) else None
+            if base in command.categories and not command.categories[base].is_favourite:
+                category = base
+        if category is None:
+            return None
+        target = self._point_at("startProgram", command, category)
+        if callable(rebuilder := getattr(target, "rebuild_from_schema", None)):
+            rebuilder()
+        self._write_recovered(target, options)
+        self._history_recovery["startProgram"] = "panel"
+        return "panel"
 
     def _add_favourites(self) -> None:
         for favourite in self._favourites:
@@ -784,12 +979,26 @@ class HonCommandLoader:
         return name, command_name, base_command
 
     def _update_base_command_with_data(
-        self, base_command: HonCommand, command: dict[str, Any]
+        self, base_command: HonCommand, favourite: dict[str, Any]
     ) -> None:
-        for data in command.values():
-            if not isinstance(data, dict):
-                continue
+        """Write a favourite's saved values into its programme's copy.
+
+        The values are read in both places a favourite can carry them: groups beside
+        `command` (`{"command": {...}, "parameters": {...}}`, the shape of the pyhOn
+        fixture we inherited) and groups inside it (`{"command": {..., "parameters":
+        {...}}}`, the shape another hOn client found on a real washer, compared in
+        apk2/analysis/repo-esterni-2026-11-27/A-pyhon-revived.md 4.4). The groups
+        inside `command` are written last, so they win where both name a key. A null
+        is a value the favourite does not set: the programme's own stays.
+        """
+        command = favourite.get("command")
+        groups = [data for data in favourite.values() if isinstance(data, dict)]
+        if isinstance(command, dict):
+            groups += [data for data in command.values() if isinstance(data, dict)]
+        for data in groups:
             for key, value in data.items():
+                if value is None:
+                    continue
                 if not (parameter := base_command.parameters.get(key)):
                     continue
                 with suppress(ValueError):
