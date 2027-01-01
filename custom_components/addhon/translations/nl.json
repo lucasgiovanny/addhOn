@@ -542,6 +542,40 @@
           "holding": "Op temperatuur houden"
         }
       },
+      "zone1_water_temp": {
+        "name": "Watertemperatuur zone 1"
+      },
+      "zone1_water_target": {
+        "name": "Doeltemperatuur water zone 1"
+      },
+      "dhw_temp": {
+        "name": "Temperatuur warm tapwater"
+      },
+      "dhw_target_temp": {
+        "name": "Doeltemperatuur warm tapwater"
+      },
+      "air_to_water_mode": {
+        "name": "Gekozen modus",
+        "state": {
+          "auto": "Auto",
+          "cool": "Koelen",
+          "heat": "Verwarmen",
+          "dhw": "Warm water",
+          "pool": "Zwembad",
+          "heat_pool": "Verwarmen + zwembad",
+          "auto_dhw": "Auto + warm water",
+          "cool_dhw": "Koelen + warm water",
+          "heat_dhw": "Verwarmen + warm water"
+        }
+      },
+      "air_to_water_operation": {
+        "name": "Huidige werking",
+        "state": {
+          "stopped": "Gestopt",
+          "cool": "Koelen",
+          "heat": "Verwarmen"
+        }
+      },
       "heat_pump_state": {
         "name": "Toestand",
         "state": {
@@ -812,6 +846,24 @@
       },
       "child_lock": {
         "name": "Kinderslot"
+      },
+      "powered_on": {
+        "name": "Ingeschakeld"
+      },
+      "fast_dhw": {
+        "name": "Snel warm water"
+      },
+      "turbo_active": {
+        "name": "Turbo actief"
+      },
+      "quiet_active": {
+        "name": "Stil actief"
+      },
+      "electric_heater_1": {
+        "name": "Elektrisch element 1"
+      },
+      "electric_heater_2": {
+        "name": "Elektrisch element 2"
       },
       "sterilization_running": {
         "name": "Sterilisatie"
@@ -1453,12 +1505,15 @@
       "fan_direction_vertical": {
         "name": "Verticale luchtrichting",
         "state": {
+          "1": "Plafond",
           "position_2": "Positie 2",
+          "3": "Vloer",
           "position_4": "Positie 4",
-          "position_5": "Positie 5",
+          "position_5": "Boost",
           "position_6": "Positie 6",
           "position_7": "Positie 7",
-          "swing": "Zwenken"
+          "swing": "Zwenken",
+          "9": "Rondom"
         }
       },
       "fan_direction_horizontal": {
@@ -1611,6 +1666,9 @@
     },
     "hpwh_boost_at_target": {
       "message": "Boost kan niet starten: het water heeft de ingestelde temperatuur al bereikt."
+    },
+    "hpwh_fahrenheit_unit": {
+      "message": "De temperatuur is niet verzonden: de boiler staat op Fahrenheit, wat nog niet wordt ondersteund. Zet hem op het bedieningspaneel op Celsius of gebruik de hOn-app."
     },
     "hpwh_sterilization_running": {
       "message": "Niet beschikbaar zolang de anti-legionellacyclus loopt."

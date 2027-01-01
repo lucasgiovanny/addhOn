@@ -586,6 +586,16 @@ class AirPurifierBinaryTableTest(unittest.TestCase):
                 # shared derivation the water_heater entity uses -- see
                 # test_water_heater's drift guard.
                 ("HW", "vacation_active"),
+                # The air-to-water heat pump (#158): 0 and 1 only, any other code is
+                # unknown rather than off, in either numeric spelling.
+                *(
+                    ("AW", key)
+                    for key in (
+                        "powered_on", "fast_dhw", "sterilization_running",
+                        "eco_active", "turbo_active", "quiet_active",
+                        "vacation_active", "electric_heater_1", "electric_heater_2",
+                    )
+                ),
                 # Washer maintenance: `drumCleaning` / `filterCleaning` are the
                 # statistics counter `{tot, count, remaining, percentage}`, not a flag.
                 ("WM", "drum_clean_needed"),

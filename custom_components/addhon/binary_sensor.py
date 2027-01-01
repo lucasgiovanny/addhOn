@@ -29,6 +29,7 @@ from .base_entity import HonAccountCoordinatorEntity, HonBaseEntity, coordinator
 from .const import (
     APPLIANCE_AC,
     APPLIANCE_AP,
+    APPLIANCE_AW,
     APPLIANCE_DW,
     APPLIANCE_FR,
     APPLIANCE_FRE,
@@ -56,6 +57,7 @@ from .const import (
     WM_ATTR_STATUS,
 )
 from .air_purifier import co_alarm, has_problem, is_engaged
+from .air_to_water import flag
 from .debug_utils import redact_id
 from .hw_values import HW_MACH_MODE_ATTR, hw_vacation_active
 from .hpwh import code as _hpwh_code
@@ -176,8 +178,9 @@ _KEEP_FRESH = HonBinarySensorEntityDescription(
 # (`getAppliancePhaseFromParameters`, apk2 decomp.txt:1361041): 0 and 1 are READY in
 # `machModeToWashingPhase` (@1003985-1004011), 3 PAUSE, 5 SCHEDULED, 6 ERROR.
 _PHASE_BLIND_MODES = frozenset({"0", "1", "3", "5", "6"})
-# The end-of-cycle tumbling: TUMBLING_START on the standard table, TUMBLING on HQD.
-_TUMBLING_PHASE = "20"
+# The end-of-cycle tumbling: 20 is TUMBLING_START on the standard table and TUMBLING on
+# HQD; 29, new in app 2.33.5, is TUMBLING_START on both (apk3 decomp.txt:986852, 987159).
+_TUMBLING_PHASES = frozenset({"20", "29"})
 
 
 def keep_fresh_phase(fresh_air, phase, mach_mode) -> bool:
@@ -187,14 +190,14 @@ def keep_fresh_phase(fresh_air, phase, mach_mode) -> bool:
     TUMBLING_START (dashboard header decomp.txt:2612411-2612546, `ActivityInfoWashing`
     @3983945-3983990). The flag alone is not enough: a reporter's HQD washer sets it at
     Start and still reports 1 once idle with the door open. On HQD the app's own test
-    never holds, since there `prPhase` 20 maps to TUMBLING (@1003829-1003905); the same
-    number is read on both tables here. A missing `prPhase` is READY in the app.
+    holds at 29 only, since there `prPhase` 20 maps to TUMBLING (@1003829-1003905); 20
+    is read on both tables here all the same. A missing `prPhase` is READY in the app.
     """
     if _hpwh_code(fresh_air) != "1":
         return False
     if _hpwh_code(mach_mode) in _PHASE_BLIND_MODES:
         return False
-    return _hpwh_code(phase) == _TUMBLING_PHASE
+    return _hpwh_code(phase) in _TUMBLING_PHASES
 
 # Connectivity: UNIVERSAL (every device) and ALWAYS available (it must be able to
 # signal 'disconnected'). Reads the `available` flag (from the engine, from
@@ -637,6 +640,47 @@ _HEAT_PUMP_BINARY: tuple[HonBinarySensorEntityDescription, ...] = (
 # subsystem that never changes are clutter, not telemetry -- they can return the day a
 # capture shows the subsystem alive.
 
+
+def _aw_flag(
+    key: str, attr: str, icon: str, *, running: bool = False, enabled: bool = True
+) -> HonBinarySensorEntityDescription:
+    return HonBinarySensorEntityDescription(
+        key=key,
+        attr_key=attr,
+        icon=icon,
+        device_class=BinarySensorDeviceClass.RUNNING if running else None,
+        value_fn=flag,
+        entity_registry_enabled_default=enabled,
+    )
+
+
+# Air-to-water heat pump (AW, #158): the state the unit reports, never the setting
+# that asks for it (`fastDhwStatus`, not `fastDhw`). The app compares each with '1'
+# (apk2 decomp.txt:2317933-2318117 turbo, quiet, eco, sterilization and holiday,
+# 2184305-2184314 fast hot water, 3976484-3976573 power).
+_AIR_TO_WATER_BINARY: tuple[HonBinarySensorEntityDescription, ...] = (
+    _aw_flag("powered_on", "onOffStatus", "mdi:power"),
+    _aw_flag("fast_dhw", "fastDhwStatus", "mdi:water-boiler"),
+    _aw_flag(
+        "sterilization_running", "sterilizationModeStatus", "mdi:bacteria-outline",
+        running=True,
+    ),
+    _aw_flag("eco_active", "ecoModeStatus", "mdi:leaf"),
+    _aw_flag("turbo_active", "turboModeStatus", "mdi:rocket-launch"),
+    _aw_flag("quiet_active", "quietModeStatus", "mdi:volume-off"),
+    _aw_flag("vacation_active", "holidayActState", "mdi:beach"),
+    # Disabled by default: the meaning is inferred from the name only, not proven. The
+    # app never reads either key, and they were 0 on both units seen.
+    _aw_flag(
+        "electric_heater_1", "iduElectricHeaterActState1", "mdi:heating-coil",
+        running=True, enabled=False,
+    ),
+    _aw_flag(
+        "electric_heater_2", "iduElectricHeaterActState2", "mdi:heating-coil",
+        running=True, enabled=False,
+    ),
+)
+
 # Air purifier (AP). Both signals are reported and meaningful with the purifier
 # stopped, so neither is gated on power (unlike the AP environmental sensors).
 _AIR_PURIFIER_BINARY: tuple[HonBinarySensorEntityDescription, ...] = (
@@ -717,6 +761,7 @@ BINARY_SENSORS: dict[str, tuple[HonBinarySensorEntityDescription, ...]] = {
     APPLIANCE_HO: _HOOD_BINARY,
     APPLIANCE_WH: _WATER_HEATER_BINARY,
     APPLIANCE_HW: _HEAT_PUMP_BINARY,
+    APPLIANCE_AW: _AIR_TO_WATER_BINARY,
     APPLIANCE_LC: _LC_BINARY,
 }
 
@@ -805,7 +850,9 @@ class HonBinarySensor(HonBaseEntity, BinarySensorEntity):
         self.entity_description = description
         self._attr_translation_key = description.translation_key or description.key
         self._attr_unique_id = f"{appliance_id}_{description.key}"
-        self._attr_entity_registry_enabled_default = description.enabled_default
+        self._attr_entity_registry_enabled_default = (
+            description.enabled_default and description.entity_registry_enabled_default
+        )
         if description.unit is not None:
             # A Laundry Centre unit: its own child device and a unique_id that names it,
             # since the washer and the dryer share every key (#124).

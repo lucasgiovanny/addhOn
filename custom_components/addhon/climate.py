@@ -42,19 +42,16 @@ from .const import (
 )
 from .debug_utils import command_names, redact_id
 from .ac_command import (
+    async_send_ac_stop,
     async_send_settings,
     fixed_vertical_value,
     param_allowed_values,
+    program_settings,
     settings_param,
-    unsynced_settings,
     with_self_clean_off,
 )
-from .hon_commands import async_send_command, param_range, param_values, snap_to_range
+from .hon_commands import action_turn, param_range, param_values, snap_to_range
 from .program_options import async_send_program, startprogram_command
-
-# startProgram/stopProgram are the two program-based AC write commands (see
-# AC_PROGRAM_MAP in const.py). The names are stable across program category swaps.
-STOPPROGRAM_COMMAND = "stopProgram"
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -434,6 +431,23 @@ class HaierClimateEntity(HonBaseEntity, ClimateEntity):
         exactly as before. Program-based model: OFF -> stopProgram; a concrete mode ->
         startProgram with the mapped iot_<mode> program.
         """
+        await self._async_send_hvac_mode(hvac_mode)
+        await self._async_refresh_after("set_hvac_mode")
+
+    async def _async_refresh_after(self, action: str) -> None:
+        """Read the unit again after `action`'s send, outside the appliance's turn."""
+        try:
+            await self._async_request_command_refresh()
+        except Exception as err:
+            _LOGGER.error("Climate: %s error: %s", action, err, exc_info=True)
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="command_error",
+                translation_placeholders={"error": str(err)},
+            ) from err
+
+    async def _async_send_hvac_mode(self, hvac_mode: HVACMode) -> None:
+        """The send of `async_set_hvac_mode`, without the read that follows it."""
         appliance = self._appliance
         client = self._hon_client
         # Both checks BEFORE the try: a missing appliance/client must surface the
@@ -454,14 +468,11 @@ class HaierClimateEntity(HonBaseEntity, ClimateEntity):
         try:
             if hvac_mode == HVACMode.OFF:
                 if program_based:
-                    # Program-based OFF: stopProgram carries the mandatory fixed
-                    # onOffStatus="0"; the engine serializes it. The key beep goes as
-                    # Home Assistant set it (issue #152).
+                    # Program-based OFF: stopProgram with onOffStatus="0" alone, as the
+                    # app sends it, plus the key beep as Home Assistant set it (issues
+                    # #152 and #160).
                     _LOGGER.debug("Climate debug: set_hvac_mode OFF -> stopProgram")
-                    await async_send_command(
-                        self.hass, client, appliance, STOPPROGRAM_COMMAND,
-                        unsynced_settings(appliance, STOPPROGRAM_COMMAND),
-                    )
+                    await async_send_ac_stop(self.hass, client, appliance)
                 else:
                     _LOGGER.debug("Climate debug: set_hvac_mode OFF -> onOffStatus=0")
                     await self._send_command_in_executor(
@@ -474,7 +485,8 @@ class HaierClimateEntity(HonBaseEntity, ClimateEntity):
                     program_code,
                 )
                 await async_send_program(
-                    self.hass, client, appliance, program_code, unsynced_settings(appliance)
+                    self.hass, client, appliance, program_code,
+                    program_settings(appliance, program_code),
                 )
             else:
                 # HVACMode is a StrEnum: .value returns the string directly ("cool", "heat", etc.)
@@ -495,7 +507,6 @@ class HaierClimateEntity(HonBaseEntity, ClimateEntity):
                         appliance, {"onOffStatus": "1", "machMode": str(mode_key)}
                     ),
                 )
-            await self._async_request_command_refresh()
         except Exception as err:
             _LOGGER.error("Climate: set_hvac_mode error: %s", err, exc_info=True)
             raise HomeAssistantError(
@@ -531,7 +542,7 @@ class HaierClimateEntity(HonBaseEntity, ClimateEntity):
                 )
                 await async_send_program(
                     self.hass, client, appliance, AC_PROGRAM_SIMPLE_START,
-                    unsynced_settings(appliance),
+                    program_settings(appliance, AC_PROGRAM_SIMPLE_START),
                 )
             else:
                 _LOGGER.debug("Climate debug: turn_on -> onOffStatus=1 (mode preserved)")
@@ -571,7 +582,24 @@ class HaierClimateEntity(HonBaseEntity, ClimateEntity):
         return mode
 
     async def async_set_temperature(self, **kwargs) -> None:
+        """Send the target temperature, in this appliance's turn when a mode comes with it.
+
+        The mode asked is compared with the current one, which a start or a power off
+        still awaiting its answer is about to change: heat asked during a power off
+        from heat is a start, not a setpoint alone (PR #162 review).
+        """
+        if kwargs.get("hvac_mode") is None:
+            sent = await self._async_send_temperature(**kwargs)
+        else:
+            async with action_turn(self._appliance):
+                sent = await self._async_send_temperature(**kwargs)
+        if sent:
+            await self._async_refresh_after("set_temperature")
+
+    async def _async_send_temperature(self, **kwargs) -> bool:
         """Send the target temperature, with the `hvac_mode` it may carry.
+
+        Returns whether anything was sent, for the read that follows.
 
         Home Assistant passes the `hvac_mode` of `climate.set_temperature` here as a
         keyword, it does not call `async_set_hvac_mode` (owner's decisions of
@@ -594,7 +622,7 @@ class HaierClimateEntity(HonBaseEntity, ClimateEntity):
         temp = kwargs.get("temperature")
         if temp is None:
             _LOGGER.debug("Climate debug: set_temperature ignored, temperature absent kwargs=%s", kwargs)
-            return
+            return False
         requested = kwargs.get("hvac_mode")
         hvac_mode = None if requested is None else self._requested_hvac_mode(requested)
         appliance = self._appliance
@@ -613,9 +641,10 @@ class HaierClimateEntity(HonBaseEntity, ClimateEntity):
                 temp,
                 current,
             )
-            if current != HVACMode.FAN_ONLY:
-                await self.async_set_hvac_mode(HVACMode.FAN_ONLY)
-            return
+            if current == HVACMode.FAN_ONLY:
+                return False
+            await self._async_send_hvac_mode(HVACMode.FAN_ONLY)
+            return True
         program_based = self._is_program_based()
         if hvac_mode is None or hvac_mode == current:
             plan = "temperature"
@@ -661,7 +690,7 @@ class HaierClimateEntity(HonBaseEntity, ClimateEntity):
                 )
                 await async_send_program(
                     self.hass, client, appliance, program_code,
-                    unsynced_settings(appliance, extra={"tempSel": send_value}),
+                    program_settings(appliance, program_code, extra={"tempSel": send_value}),
                 )
             elif plan == "start":
                 _LOGGER.debug(
@@ -691,8 +720,6 @@ class HaierClimateEntity(HonBaseEntity, ClimateEntity):
                     send_value,
                 )
                 await self._send_command_in_executor(client, appliance, {"tempSel": send_value})
-            if plan != "temperature_then_off":
-                await self._async_request_command_refresh()
         except Exception as err:
             _LOGGER.error("Climate: set_temperature error: %s", err, exc_info=True)
             raise HomeAssistantError(
@@ -701,8 +728,9 @@ class HaierClimateEntity(HonBaseEntity, ClimateEntity):
                 translation_placeholders={"error": str(err)},
             ) from err
         if plan == "temperature_then_off":
-            # The setpoint is written: now the model's own power-off, which refreshes.
-            await self.async_set_hvac_mode(HVACMode.OFF)
+            # The setpoint is written: now the model's own power-off.
+            await self._async_send_hvac_mode(HVACMode.OFF)
+        return True
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         """Send the fan speed based on the map in const.py."""

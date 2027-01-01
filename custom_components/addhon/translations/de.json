@@ -542,6 +542,40 @@
           "holding": "Halten"
         }
       },
+      "zone1_water_temp": {
+        "name": "Wassertemperatur Zone 1"
+      },
+      "zone1_water_target": {
+        "name": "Zieltemperatur Wasser Zone 1"
+      },
+      "dhw_temp": {
+        "name": "Warmwassertemperatur"
+      },
+      "dhw_target_temp": {
+        "name": "Zieltemperatur Warmwasser"
+      },
+      "air_to_water_mode": {
+        "name": "Gewählter Modus",
+        "state": {
+          "auto": "Auto",
+          "cool": "Kühlen",
+          "heat": "Heizen",
+          "dhw": "Warmwasser",
+          "pool": "Pool",
+          "heat_pool": "Heizen + Pool",
+          "auto_dhw": "Auto + Warmwasser",
+          "cool_dhw": "Kühlen + Warmwasser",
+          "heat_dhw": "Heizen + Warmwasser"
+        }
+      },
+      "air_to_water_operation": {
+        "name": "Aktueller Betrieb",
+        "state": {
+          "stopped": "Gestoppt",
+          "cool": "Kühlen",
+          "heat": "Heizen"
+        }
+      },
       "heat_pump_state": {
         "name": "Zustand",
         "state": {
@@ -812,6 +846,24 @@
       },
       "child_lock": {
         "name": "Kindersicherung"
+      },
+      "powered_on": {
+        "name": "Eingeschaltet"
+      },
+      "fast_dhw": {
+        "name": "Schnelles Warmwasser"
+      },
+      "turbo_active": {
+        "name": "Turbo aktiv"
+      },
+      "quiet_active": {
+        "name": "Leise aktiv"
+      },
+      "electric_heater_1": {
+        "name": "Heizstab 1"
+      },
+      "electric_heater_2": {
+        "name": "Heizstab 2"
       },
       "sterilization_running": {
         "name": "Sterilisation"
@@ -1453,12 +1505,15 @@
       "fan_direction_vertical": {
         "name": "Vertikale Luftrichtung",
         "state": {
+          "1": "Decke",
           "position_2": "Position 2",
+          "3": "Boden",
           "position_4": "Position 4",
-          "position_5": "Position 5",
+          "position_5": "Boost",
           "position_6": "Position 6",
           "position_7": "Position 7",
-          "swing": "Schwenken"
+          "swing": "Schwenken",
+          "9": "Rundum"
         }
       },
       "fan_direction_horizontal": {
@@ -1611,6 +1666,9 @@
     },
     "hpwh_boost_at_target": {
       "message": "Boost kann nicht starten: Das Wasser hat die eingestellte Temperatur bereits erreicht."
+    },
+    "hpwh_fahrenheit_unit": {
+      "message": "Die Temperatur wurde nicht gesendet: Der Warmwasserbereiter ist auf Fahrenheit eingestellt, was noch nicht unterstützt wird. Stelle am Bedienfeld Celsius ein oder verwende die hOn-App."
     },
     "hpwh_sterilization_running": {
       "message": "Nicht verfügbar, während der Legionellenschutz-Zyklus läuft."

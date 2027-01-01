@@ -709,6 +709,31 @@ class HonCommand:
             params["dryTime"] = "0"
             params["dryProgFlag"] = "1"
 
+    def _drop_level_zero_beside_time(self, params: dict[str, str | float]) -> None:
+        """A washer start with a drying time does not send a dry level "0",
+        except on an HQD washer-dryer.
+
+        The app 2.33.5 deletes `dryLevel` from a WM or WD start when
+        `Number(dryTime) > 0` and `dryLevel === '0'`, after the builder and
+        `checkDryAndAutodoseOptions` (apk3 decomp.txt:2667124-2667161), whatever the
+        `programType`. Runs after `_apply_dry_mode`, as there.
+
+        That is the app's new programme screen. Its HQD Haier screen puts `dryLevel`
+        "0" in with the drying on (`checkWashParameters`, @4474120-4474314, run by the
+        start at @4466807) and does not delete it, so an HQD washer-dryer, the one
+        `_apply_hqd_dry_flag` treats as that screen does, keeps it (owner's decision
+        of 2026-12-22). That an HQD washer-dryer gets that screen is presumed: the app
+        chooses by a remote setting we cannot read.
+        """
+        if getattr(self._appliance, "appliance_type", "") == "WD" and self._is_hqd():
+            return
+        if (
+            self._is_washer_start()
+            and _js_number(params.get("dryTime")) > 0
+            and params.get("dryLevel") in ("0", 0)
+        ):
+            del params["dryLevel"]
+
     def _apply_hqd_dry_flag(self, params: dict[str, str | float]) -> None:
         """`dryProgFlag` follows the drying on an HQD washer-dryer, as the Haier screen.
 
@@ -755,7 +780,9 @@ class HonCommand:
         Here: keys we compute reset (`_reset_computed_start_keys`), keys without a
         value dropped (`_drop_unset_start_keys`), the washer label and delay as before,
         a dryer's energyLabel '0' and duration (`_add_dryer_duration`), the dry-mode
-        rule last (`_apply_dry_mode`). Every other body is unchanged.
+        rule (`_apply_dry_mode`), then a washer's dry level "0" beside a drying time
+        is left out (`_drop_level_zero_beside_time`, not on an HQD washer-dryer). Every
+        other body is unchanged.
 
         `program_label` is the translated programme name for a washer, washer-dryer
         or tumble-dryer start's `attributes.prStr` (see `_program_label_to_send`);
@@ -845,6 +872,7 @@ class HonCommand:
                 ancillary["energyLabel"] = "0"
             self._add_dryer_duration(params, ancillary)
             self._apply_dry_mode(params, chosen_options)
+            self._drop_level_zero_beside_time(params)
             self._apply_hqd_dry_flag(params)
         # Only a washer, washer-dryer or dryer start names its programme; every other
         # body keeps its shape.
@@ -874,10 +902,16 @@ class HonCommand:
         # The mirror copies `params`, what went out, not the command: a push landing
         # during the await resyncs `settings` from the old shadow, and mirroring the
         # command then shielded those old values (PR #121 review). The `settings`
-        # command, the only one a push rewrites, is then realigned to the shadow.
+        # command, the only one a push rewrites, is then realigned to the shadow: on an
+        # AC after a start too, since the next start carries the `settings` values and
+        # would send the previous mode and setpoint again, and with the values sent
+        # where the shadow has none: a fan change after a start the cloud reports no
+        # power state for would turn the unit off (PR #162 review).
         if sync_shadow:
             self.appliance.sync_payload_to_params(params)
-            if self._name == "settings":
+            if self._is_ac():
+                self.appliance.sync_params_to_command("settings", params)
+            elif self._name == "settings":
                 self.appliance.sync_params_to_command("settings")
         return result
 
@@ -940,6 +974,9 @@ class HonCommand:
                 continue
             ancillary[name] = parameter.intern_value
         return ancillary
+
+    def _is_ac(self) -> bool:
+        return getattr(self._appliance, "appliance_type", "") == "AC"
 
     def _echoes_program_rules(self) -> bool:
         """A start whose body carries `programRules` back, as the app's does (#150)."""
